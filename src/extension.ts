@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {fetchGatewayModels,errorText} from './core/gateway';
 import {normalizeBaseUrl,validateCapabilities,DEFAULT_TEMPLATE,copilotModel,effectiveCapabilities,validId,gatewayLimits,withGatewayLimits} from './core/models';
 import {Provider,Store} from './vscode/storage';
-import {applyProvider,removeProviderModels,rebuild} from './vscode/bridge';
+import {applyProvider,removeProviderModels,rebuild,recoverForApply} from './vscode/bridge';
 import {probeCount,FullResult} from './core/probe';
 import {runProbeBatch,BatchProgress} from './core/probe-runner';
 import {runDetection,DetectionProgress,DetectionResult} from './core/detection-runner';
@@ -155,9 +155,11 @@ export function activate(context:vscode.ExtensionContext){
     if(m.type==='remove'){const removed=p.selected.filter(id=>ids.includes(id));if(!removed.length)return;if(!(await requested(`从Copilot移除筛选范围${removed.length}个模型：${removed.join('、')}？`)))return;await saveLocal({...p,selected:p.selected.filter(id=>!ids.includes(id))});}
     else{const prepared=prepareApplication(p,ids,detections[p.id]);const {overrides,applied,skipped,preview}=prepared;
      if(!applied.length)throw Error('没有可应用的模型。\n'+skipped.join('\n'));
-     if(!(await requested(`将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
-     await saveLocal({...p,overrides,selected:[...new Set([...p.selected,...applied])]});for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
-     feedback={message:`已应用${applied.length}个模型；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
+     if(!(await requested(`若当前模型配置为空，将先备份并恢复本地受管组（不恢复手写条目）。
+将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
+     const restored=await recoverForApply(p,()=>store.providers);
+     try{await saveLocal({...p,overrides,selected:[...new Set([...p.selected,...applied])]});}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
+     feedback={message:`${restored?'已从本地记录重建配置；':''}已应用${applied.length}个模型；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
     }
    }else if(m.type==='probePreferences'){
     await context.globalState.update('probePreferences',validatePreferences({concurrency:m.concurrency,timeoutSeconds:m.timeoutSeconds,...(m.perModelConcurrency!==undefined?{perModelConcurrency:m.perModelConcurrency}:{}),...(m.forceAllProtocols!==undefined?{forceAllProtocols:m.forceAllProtocols}:{})}));

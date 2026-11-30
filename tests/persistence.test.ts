@@ -1,6 +1,6 @@
 import {test,expect,mock} from 'bun:test';
 import {DEFAULT_TEMPLATE} from '../src/core/models';
-import {mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,readFileSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 mock.module('vscode',()=>({Uri:{file:(fsPath:string)=>({fsPath})},extensions:{getExtension:()=>undefined},ExtensionMode:{Production:1,Development:2,Test:3},ProgressLocation:{Notification:15},window:{withProgress:async(_:any,fn:any)=>fn({report(){}},{onCancellationRequested:()=>({dispose(){}})}),createOutputChannel:()=>({appendLine(){},dispose(){}})},commands:{registerCommand:()=>({dispose(){}})},workspace:{textDocuments:[]}}));
@@ -12,6 +12,44 @@ test('one million model/template persist across extension restart without gatewa
 test('bound save writes one million to isolated Copilot JSON and retains it on restart',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-limits-')),file=join(dir,'chatLanguageModels.json'),s=setup(true);const store=s.data.get('store.v2');store.providers[0].binding.file=file;writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.fake}',models:[]}]));const h=s.open();try{const r=await h.api.dispatch({type:'configure',id:'p',modelId:'a',capabilities:{...DEFAULT_TEMPLATE,contextWindow:1000000,maxInputTokens:900000,maxOutputTokens:100000}});expect(r.ok).toBe(true);expect(JSON.parse(readFileSync(file,'utf8'))[0].models[0].contextWindow).toBe(1000000);expect(h.api.state().providers[0].syncError).toBeUndefined();}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
 test('bulk maxima replace declared limits only and leave unknown models untouched',async()=>{const s=setup(),store=s.data.get('store.v2');store.providers[0].models.push({id:'b',name:'b',source:'user-template',limits:{contextWindow:1000000,maxOutputTokens:128000,maxInputTokens:900000}});store.providers[0].overrides.a={...DEFAULT_TEMPLATE,contextWindow:500000};const h=s.open();try{h.api.setConfirmForTest(async text=>{expect(text).toContain('上限未知');return true;});expect((await h.api.dispatch({type:'maximizeLimits',id:'p'})).ok).toBe(true);const p=h.api.state().providers[0];expect(p.overrides.a.contextWindow).toBe(500000);expect(p.overrides.b.contextWindow).toBe(1000000);expect(p.overrides.b.maxOutputTokens).toBe(128000);expect(p.overrides.b.maxInputTokens).toBe(900000);}finally{h.close();}});
 test('unified apply/remove respects subset and keeps unrelated selected model',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-apply-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),store=s.data.get('store.v2'),p=store.providers[0];p.binding.file=file;p.templateConfirmed=true;p.template={...DEFAULT_TEMPLATE,contextWindow:1000000};p.models.push({id:'b',name:'b',source:'user-template'});writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.fake}',models:[]}]));const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'apply',id:'p',ids:['b']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['a','b']);expect(h.api.state().providers[0].overrides.b.contextWindow).toBe(1000000);expect((await h.api.dispatch({type:'remove',id:'p',ids:['a']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['b']);expect(JSON.parse(readFileSync(file,'utf8'))[0].models.map((m:any)=>m.id)).toEqual(['b']);}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
+for(const scenario of ['empty','empty array','cancel','dirty','corrupt'] as const){
+ test(`explicit apply recovery: ${scenario}`,async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'gateway-apply-recovery-')),file=join(dir,'chatLanguageModels.json');
+  const original=scenario==='empty'?'':scenario==='corrupt'?'[{"name":"manual"':'[]';
+  const s=setup(true),providers=s.data.get('store.v2').providers,p=providers[0];
+  p.binding.file=file;p.baseUrl='http://127.0.0.1:43123/v1';p.templateConfirmed=true;p.owned=['a'];
+  const other=structuredClone(p);other.id='q';other.binding.group='second';other.binding.reference='${input:chat.lm.secret.second}';
+  other.models=[{id:'c',name:'c',source:'user-template'}];other.selected=['c'];other.owned=['c'];other.baseUrl=p.baseUrl;providers.push(other);
+  p.models.push({id:'b',name:'b',source:'user-template'});writeFileSync(file,original);
+  const vs=require('vscode'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments];
+  const document={uri:{scheme:'file',fsPath:file},isDirty:scenario==='dirty'},openCommand='workbench.action.openLanguageModelsJson';
+  const commands:string[]=[],prompts:string[]=[];
+  vs.commands.getCommands=async()=>[openCommand];vs.window.activeTextEditor=undefined;vs.workspace.textDocuments=[document];
+  vs.commands.executeCommand=async(cmd:string)=>{commands.push(cmd);expect(cmd).toBe(openCommand);vs.window.activeTextEditor={document};};
+  const h=s.open();try{
+   const before=structuredClone(s.data.get('store.v2'));
+   h.api.setConfirmForTest(async text=>{prompts.push(text);return scenario!=='cancel';});
+   const result=await h.api.dispatch({type:'apply',id:'p',ids:['b']});
+   if(scenario==='empty'||scenario==='empty array'){
+    expect(result.error).toBeUndefined();expect(result.ok).toBe(true);expect(commands).toContain(openCommand);expect(prompts).toHaveLength(1);
+    const groups=JSON.parse(readFileSync(file,'utf8'));expect(groups).toHaveLength(2);
+    for(const [provider,ids] of [[p,['a','b']],[other,['c']]] as const){
+     const group=groups.find((g:any)=>g.name===provider.binding.group);
+     expect(group.apiKey).toBe(provider.binding.reference);expect(group.models.map((m:any)=>m.id)).toEqual(ids);
+     const stored=s.data.get('store.v2').providers.find((v:any)=>v.id===provider.id);
+     expect(stored.selected).toEqual(ids);expect(stored.owned).toEqual(ids);
+    }
+    const backups=join(dir,'GatewaySync-backups');expect(readdirSync(backups).map(n=>readFileSync(join(backups,n),'utf8'))).toContain(original);
+   }else{
+    expect(result.ok).toBe(scenario==='cancel');
+    if(scenario==='cancel'){expect(prompts).toHaveLength(1);expect(commands).toEqual([]);}
+    expect(readFileSync(file,'utf8')).toBe(original);expect(readdirSync(dir)).toEqual(['chatLanguageModels.json']);
+    expect(s.data.get('store.v2')).toEqual(before);
+   }
+  }finally{h.close();[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
+ });
+}
+
 for(const single of [false,true])test('batch detection then immediate '+(single?'row':'top')+' apply survives another model rate limit without redetection',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'gateway-batch-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),p=s.data.get('store.v2').providers[0];let release!:()=>void;const gate=new Promise<void>(r=>release=r);let calls=0;
  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){calls++;const b:any=await req.json();if(b.model==='b'){await gate;return new Response('',{status:429});}return Response.json({choices:[{message:b.tools?{tool_calls:[{function:{name:'gateway_capability_test',arguments:'{"value":"probe-ok"}'}}]}:{content:JSON.stringify(b).includes('image/png')?'blue':'OK'}}]});}});

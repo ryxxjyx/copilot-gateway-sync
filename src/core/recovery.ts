@@ -34,11 +34,14 @@ export function recoveryPlan(file:string,providers:Provider[]){
  }
  return groups;
 }
+export function emptyModelFile(raw:string){
+ const body=raw.replace(/^﻿/,'').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,'');
+ return body===''||(body.startsWith('[')&&body.endsWith(']')&&!/[^ \t\r\n]/.test(body.slice(1,-1)));
+}
 export async function recoverFile(file:string,providers:()=>Provider[],check:()=>void,approve:(preview:string)=>Promise<boolean>,current:()=>Promise<string>){
  check();const stat=()=>{const s=lstatSync(file,{bigint:true});if(!s.isFile())fail('目标不是普通文件');return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;};
  const stamp=stat(),bytes=readFileSync(file),raw=bytes.toString('utf8');
- const body=raw.replace(/^﻿/,'').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,'');
- if(body!==''&&!(body.startsWith('[')&&body.endsWith(']')&&!/[^ \t\r\n]/.test(body.slice(1,-1))))fail('仅可重建已保存的空文件或纯空数组');
+ if(!emptyModelFile(raw))fail('仅可重建已保存的空文件或纯空数组');
  const groups=recoveryPlan(file,providers()),after=JSON.stringify(groups,null,2)+'\n';
  if(!await approve(`请先尝试撤销、文件历史或有效备份；重建无法找回手写条目或自定义设置。\n${file}\n`+ (groups.map(g=>`${g.name}：${g.models.length} 个模型`).join('\n')||'无已绑定组：仅初始化空数组；之后使用正常应用操作。')))return false;
  await withFileLock(file,async()=>{

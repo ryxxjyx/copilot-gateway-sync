@@ -1,4 +1,4 @@
-import {recoverFile} from '../core/recovery';
+import {recoverFile,emptyModelFile} from '../core/recovery';
 import * as vscode from 'vscode';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -57,6 +57,14 @@ export async function applyProvider(provider:Provider,key:string,wanted:any[],st
  });
 }
 
+export async function recoverForApply(p:Provider,providers:()=>Provider[]){
+ // If the host lacks this command, let normal application report it and retain the local selection.
+ if(!p.binding&&!(await vscode.commands.getCommands(true)).includes('workbench.action.openLanguageModelsJson'))return false;
+ const file=p.binding?.file??await activeModelFile();checkDirty(file);
+ const raw=fs.readFileSync(file,'utf8');if(!emptyModelFile(raw)){decode(raw);return false;}
+ if(await activeModelFile()!==file)throw Error('当前 profile 与待恢复绑定不一致');
+ return recoverFile(file,providers,()=>checkDirty(file),async()=>true,activeModelFile);
+}
 export async function rebuild(providers:()=>Provider[],confirm:(text:string)=>Promise<boolean>){
  const file=await activeModelFile();return recoverFile(file,providers,()=>checkDirty(file),confirm,activeModelFile);
 }
