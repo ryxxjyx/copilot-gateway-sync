@@ -1,0 +1,28 @@
+{
+  "name": "copilot-gateway-sync",
+  "version": "0.4.8",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ryxxjyx/copilot-gateway-sync.git"
+  },
+  "publisher": "local-gateway-tools",
+  "displayName": "Copilot Gateway Sync — 一次性旧配置迁移助手",
+  "description": "仅由新版发起并经同意导出非密钥设置。",
+  "main": "./dist/helper.js",
+  "activationEvents": [],
+  "gatewayMigrationSchema": 1,
+  "files": [
+    "dist/helper.js",
+    "LICENSE"
+  ]
+}

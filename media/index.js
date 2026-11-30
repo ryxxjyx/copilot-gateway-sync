@@ -53,6 +53,7 @@ function render(){const p=provider();$('providers').replaceChildren();for(const 
  if(!groups.size)root.append(element('p',p?'没有匹配模型。点击“刷新列表”获取。':'填写网关和Key，保存后自动请求模型列表。','hint'));
  for(const m of visible()){updateResult(m.id);updateProtocol(m.id);}controls();updateProgress();
 }
+$('migrate').onclick=()=>post('migrate');$('rebuild').onclick=()=>post('rebuild');
 $('save').onclick=()=>{try{const key=$('key').value;action('save',{name:$('name').value,baseUrl:$('base').value,apiKey:key,interval:Number($('interval').value),automatic:$('auto').checked,template:readCapabilities($('template')),templateConfirmed:$('confirmed').checked},'template');$('key').value='';}catch(e){formError('template',e);}};
 $('deleteProvider').onclick=()=>post('deleteProvider');$('new').onclick=()=>post('new');$('refresh').onclick=()=>post('refresh');$('search').oninput=render;$('only').onchange=render;
 $('addVisible').onclick=()=>post('apply',{ids:visible().map(m=>m.id)});$('removeAll').onclick=()=>post('remove',{ids:visible().map(m=>m.id)});

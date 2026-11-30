@@ -1,10 +1,12 @@
 import './core/runtime';
+import {migrate} from './vscode/migrate';
+import {legacyId} from './core/migration';
 import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
 import {fetchGatewayModels,errorText} from './core/gateway';
 import {normalizeBaseUrl,validateCapabilities,DEFAULT_TEMPLATE,copilotModel,effectiveCapabilities,validId,gatewayLimits,withGatewayLimits} from './core/models';
 import {Provider,Store} from './vscode/storage';
-import {applyProvider,removeProviderModels} from './vscode/bridge';
+import {applyProvider,removeProviderModels,rebuild} from './vscode/bridge';
 import {probeCount,FullResult} from './core/probe';
 import {runProbeBatch,BatchProgress} from './core/probe-runner';
 import {runDetection,DetectionProgress,DetectionResult} from './core/detection-runner';
@@ -24,7 +26,7 @@ export function activate(context:vscode.ExtensionContext){
  const stage=(label:string)=>{operation={label,startedAt:Date.now()};panel?.webview.postMessage({type:'operation',operation});};
  const persist=async()=>{await context.globalState.update('store.v2',store);};
  const find=(id:any)=>{if(typeof id!=='string')throw Error('供应商ID无效');const p=store.providers.find(p=>p.id===id);if(!p)throw Error('请先保存供应商');return p;};
- const keyFor=async(p:Provider)=>{const k=await context.secrets.get('key.'+p.id);if(!k)throw Error('缺少API Key，请重新填写');return k;};
+ const keyFor=async(p:Provider)=>{const k=await context.secrets.get(p.keySlot??'key.'+p.id);if(!k)throw Error('缺少API Key，请重新填写');return k;};
  let confirmHook:undefined|((text:string)=>Promise<boolean>);
  const requested=async(text:string)=>confirmHook?confirmHook(text):await vscode.window.showWarningMessage(text,{modal:true},'继续')==='继续';
  const withProgress=async<T>(title:string,task:(reporter:any,token:any)=>Promise<T>):Promise<T>=>{const fn=(vscode.window as any).withProgress;if(typeof fn!=='function')return task({report(){}},{isCancellationRequested:false,onCancellationRequested:()=>({dispose(){}})});const loc=(vscode.ProgressLocation as any)?.Notification??(vscode.ProgressLocation as any)?.Window??15;return fn.call(vscode.window,{location:loc,title,cancellable:true},task);};
@@ -35,6 +37,20 @@ export function activate(context:vscode.ExtensionContext){
   return {...await applyProvider(p,await keyFor(p),chosen),syncError:undefined};
  };
  const replace=async(p:Provider)=>{const next={...store,providers:store.providers.map(e=>e.id===p.id?p:e)};await context.globalState.update('store.v2',next);store=next;};
+ const invalidate=(id:string)=>{delete results[id];delete comparisons[id];delete detections[id];if(progress?.providerId===id)progress=undefined;};
+ const cleanup=async(p:Provider)=>{const old=p.rotation!.candidate;await removeProviderModels(old);await context.secrets.delete(old.keySlot??'key.'+old.id);await replace({...p,rotation:undefined,syncError:undefined});};
+ const finishRotation=async(old:Provider)=>{
+  const r=old.rotation!;let candidate=r.candidate;
+  if(r.phase==='cleanup'){await cleanup(old);return;}
+  const key=await keyFor(candidate);
+  if(r.phase==='prepare'&&(old.binding||r.file)){
+   candidate=await applyProvider(candidate,key,[],{file:r.file??old.binding!.file,group:r.group});
+   await replace({...old,rotation:{...r,phase:'bound',candidate}});
+  }
+  if(candidate.binding){const wanted=candidate.selected.map(id=>copilotModel(candidate.baseUrl,candidate.models.find(m=>m.id===id)!,candidate.template,candidate.overrides[id]));candidate=await applyProvider(candidate,key,wanted);}
+  const committed:Provider={...candidate,syncError:'新连接已启用；旧连接清理待完成',rotation:{...r,phase:'cleanup',candidate:{...old,rotation:undefined}}};
+  await replace(committed);invalidate(old.id);await cleanup(committed);
+ };
  const saveLocal=async(p:Provider)=>{await replace({...p,syncError:p.selected.length||p.binding?'本地已保存，等待同步':undefined});try{await replace(await sync(p));}catch(e){const message='本地已保存，Copilot未同步：'+errorText(e);await replace({...p,syncError:message});throw Error(message);}};
  const refresh=async(p:Provider)=>{
   stage('正在连接网关并获取模型列表');
@@ -46,27 +62,45 @@ export function activate(context:vscode.ExtensionContext){
   if(!m||typeof m.type!=='string')throw Error('请求格式无效');
   if(m.type==='load'){state();return;}
   if(m.type==='cancel'){cancel?.abort();return;}
-  if(m.type==='selectProvider'){find(m.id);store.activeId=m.id;await persist();state();return;}
+  if(m.type==='selectProvider'&&!busy){find(m.id);store.activeId=m.id;await persist();state();return;}
   if(busy)throw Error('操作进行中，请稍候');busy=true;feedback=undefined;operation={label:'正在处理',startedAt:Date.now()};state();
   try{
+   if(m.type==='migrate'){await migrate(context,()=>store,async p=>{const next={...store,providers:[...store.providers,p]};await context.globalState.update('store.v2',next);store=next;},async(p,key)=>{await replace(p);await context.secrets.store(p.rotation!.slot,key);await finishRotation(p);},replace);return;}
+   if(m.type==='rebuild'){const done=await rebuild(()=>store.providers,requested);feedback={message:done?'已重建 Copilot 配置':'已取消重建',error:false};return;}
+   if(m.id&&find(m.id).importDraft&&!['recover','deleteProvider'].includes(m.type))throw Error('请通过迁移命令继续，或删除未绑定草稿');
+   if(m.id&&find(m.id).rotation&&m.type!=='recover')throw Error('切换待处理：请运行命令 Copilot: 恢复未完成的网关切换');
+   if(m.type==='recover'){
+    const p=find(m.id),r=p.rotation;if(!r)return;
+    if(m.abandon&&r.phase!=='cleanup'&&await requested(`尚未提交，放弃本次切换？未登记的组 ${r.group} 需手动核对，不会按名称删除。`)){
+     if(r.candidate.binding)await removeProviderModels(r.candidate);await context.secrets.delete(r.slot);await replace({...p,rotation:undefined,syncError:undefined});return;
+    }
+    if(m.abandon)return;
+    await finishRotation(p);feedback={message:'切换和清理已完成',error:false};return;
+   }
    if(m.type==='new'){store.activeId=undefined;state();return;}
    if(m.type==='save'){
     const old=m.id?find(m.id):undefined;const baseUrl=normalizeBaseUrl(m.baseUrl);
     if(typeof m.name!=='string'||!m.name.trim()||m.name.length>100)throw Error('供应商名称不能为空，最多100字符');
     const inputKey=typeof m.apiKey==='string'?m.apiKey.trim():'';const key=inputKey|| (old&&normalizeBaseUrl(old.baseUrl)===baseUrl?await keyFor(old):'');
     if(!key||/[^\x21-\x7e]/.test(key))throw Error('请输入有效Key，不要包含空格、中文或Bearer前缀');
-    if(old?.binding&&(baseUrl!==normalizeBaseUrl(old.baseUrl)||key!==await keyFor(old)))throw Error('已绑定供应商不允许静默更换地址/密钥，请新建供应商并移除旧组中已选择模型');
-    if(baseUrl.startsWith('http:')&&(!old?.httpApproved||old.baseUrl!==baseUrl)&&!(await requested('HTTP会明文传输API Key，确认使用此网关？')))throw Error('已取消');
+    const rotating=!!old&&(baseUrl!==normalizeBaseUrl(old.baseUrl)||!!inputKey&&inputKey!==await context.secrets.get(old.keySlot??'key.'+old.id));
+    if((rotating||baseUrl.startsWith('http:')&&(!old?.httpApproved||old.baseUrl!==baseUrl))&&!(await requested(`将凭据发送至 ${baseUrl}/models 验证。${baseUrl.startsWith('http:')?'HTTP 会明文传输 Key。':''}继续？`)))throw Error('已取消；原连接未修改');
     const template=validateCapabilities(m.template);const source='models' as const;
-    if(old&&normalizeBaseUrl(old.baseUrl)===baseUrl){await replace({...old,template,templateConfirmed:!!m.templateConfirmed,syncError:'模板已本地保存，等待同步'});delete results[old.id];}
     stage('正在连接网关并获取模型列表');
     const models=await fetchGatewayModels(baseUrl,key,source);
     const p:Provider={...(old??{id:randomUUID(),selected:[],owned:[],overrides:{}}),name:m.name.trim(),baseUrl,source,providerId:undefined,automatic:!!m.automatic,interval:Math.max(5,Math.min(1440,Number(m.interval)||60)),httpApproved:baseUrl.startsWith('http:'),template,templateConfirmed:!!m.templateConfirmed,models,lastRefresh:new Date().toISOString(),error:undefined};
-    const changed=old&&(JSON.stringify(old.template)!==JSON.stringify(template)||old.baseUrl!==baseUrl||inputKey);
-    if(changed){delete results[p.id];delete comparisons[p.id];delete detections[p.id];}
-    const updated=old?.binding?{...await applyProvider(p,key,p.selected.map(id=>{const model=models.find(x=>x.id===id)??old.models.find(x=>x.id===id);if(!model)throw Error('所选模型不在缓存中');return copilotModel(baseUrl,model,template,p.overrides[id]);})),syncError:undefined}:{...p,syncError:undefined};
-    await context.secrets.store('key.'+p.id,key);
-    store.providers=old?store.providers.map(x=>x.id===p.id?updated:x):[...store.providers,updated];store.activeId=p.id;await persist();
+    const missing=p.selected.filter(id=>!models.some(x=>x.id===id));if(missing.length)throw Error('未保存：网关缺少已选模型，请先核对并调整选择：'+missing.join('、'));
+    if(old&&rotating){
+     const token=randomUUID(),slot='rotation.'+token;
+     const pending:Provider={...old,syncError:'旧连接仍有效；切换待处理，请运行“恢复未完成的网关切换”',rotation:{slot,group:'Gateway Sync · '+token,phase:'prepare',candidate:{...p,keySlot:slot,binding:undefined,owned:[],syncError:undefined}}};
+     await replace(pending);
+     try{await context.secrets.store(slot,key);await finishRotation(pending);}catch(e){throw Error((find(old.id).rotation?.phase==='cleanup'?'新连接已启用；清理待重试':'旧连接仍有效；切换未提交')+'。运行恢复命令。'+errorText(e));}
+    }else{
+     const updated=old?.binding?await applyProvider(p,key,p.selected.map(id=>copilotModel(baseUrl,models.find(x=>x.id===id)!,template,p.overrides[id]))):p;
+     if(!old)await context.secrets.store('key.'+p.id,key);
+     const next={...store,providers:old?store.providers.map(x=>x.id===p.id?{...updated,syncError:undefined}:x):[...store.providers,updated],activeId:p.id};await context.globalState.update('store.v2',next);store=next;
+    }
+    invalidate(p.id);feedback={message:`已保存并验证 ${baseUrl}（模型列表）`,error:false};
    }else if(m.type==='deleteProvider'){
     const p=find(m.id);
     if(!(await requested(`删除供应商“${p.name}”？将停止自动刷新，移除本扩展管理的${p.owned.length}个Copilot模型（当前选择${p.selected.length}个），删除本扩展保存的API Key和供应商记录。其他供应商及手动模型不变；清理后为空的绑定管理组及其apiKey配置引用将删除，仍有手动模型的组保留引用。Copilot密钥库中的独立凭据不由本扩展删除。此操作不可撤销。`))){feedback={message:'已取消删除供应商',error:false};return;}
@@ -75,7 +109,7 @@ export function activate(context:vscode.ExtensionContext){
      await replace({...p,automatic:false});phase='已停止自动刷新，尚未清理模型';stage('正在清理本扩展管理的模型');
      const cleanup=await removeProviderModels(p);phase='已清理管理模型及可删除的空组，尚未删除本扩展API Key';
      await replace({...p,automatic:false,selected:[],owned:[],syncError:undefined});
-     await context.secrets.delete('key.'+p.id);phase='已清理模型及本扩展API Key，尚未删除供应商记录';
+     await context.secrets.delete(p.keySlot??'key.'+p.id);phase='已清理模型及本扩展API Key，尚未删除供应商记录';
      const providers=store.providers.filter(x=>x.id!==p.id),next={...store,providers,activeId:store.activeId===p.id?providers[0]?.id:store.activeId};
      await context.globalState.update('store.v2',next);store=next;
      delete results[p.id];delete comparisons[p.id];delete detections[p.id];if(progress?.providerId===p.id)progress=undefined;
@@ -166,9 +200,13 @@ export function activate(context:vscode.ExtensionContext){
   panel.onDidDispose(()=>panel=undefined,undefined,context.subscriptions);panel.webview.onDidReceiveMessage(m=>void safe(m),undefined,context.subscriptions);
  };
  // Register before reading persistent state or starting any network activity.
- context.subscriptions.push(output,vscode.commands.registerCommand('gatewaySync.open',open),vscode.commands.registerCommand('gatewaySync.sync',()=>{const p=store.providers.find(x=>x.id===store.activeId);return p?safe({type:'refresh',id:p.id}):open();}));
+ const oldExtension=vscode.extensions?.getExtension(legacyId);const competing=!!oldExtension&&oldExtension.packageJSON.gatewayMigrationSchema!==1;context.subscriptions.push(output);
+ if(!competing)context.subscriptions.push(vscode.commands.registerCommand('gatewaySync.open',open),vscode.commands.registerCommand('gatewaySync.sync',()=>{const p=store.providers.find(x=>x.id===store.activeId);return p?safe({type:'refresh',id:p.id}):open();}));
  store=context.globalState.get<Store>('store.v2')??{providers:[]};store={...store,providers:store.providers.map(p=>({...p,source:'models',providerId:undefined}))};
- let ticking=false;const tick=async()=>{if(busy||ticking)return;ticking=true;try{for(const id of store.providers.map(p=>p.id)){const p=store.providers.find(p=>p.id===id);if(p?.automatic&&(!p.lastRefresh||Date.now()-Date.parse(p.lastRefresh)>p.interval*60000)){busy=true;try{await refresh(p);}catch(e){output.appendLine(errorText(e));}finally{busy=false;operation=undefined;state();}}}}finally{ticking=false;}};
+ context.subscriptions.push(vscode.commands.registerCommand('jiangyx.gatewaySync.recover',async()=>{const p=await vscode.window.showQuickPick(store.providers.filter(p=>p.rotation).map(p=>({label:p.name,description:p.syncError,id:p.id})));if(p){const op=await vscode.window.showQuickPick(find(p.id).rotation?.phase==='cleanup'?['继续清理']:['继续重试','放弃未提交切换']);if(!op)return;const r=await safe({type:'recover',id:p.id,abandon:op==='放弃未提交切换'});if(!r.ok)await vscode.window.showErrorMessage(r.error!);}}));
+ for(const [command,type] of [['jiangyx.gatewaySync.migrate','migrate'],['jiangyx.gatewaySync.rebuild','rebuild']])context.subscriptions.push(vscode.commands.registerCommand(command,async()=>{const result=await safe({type});if(!result.ok)await vscode.window.showErrorMessage(result.error!);}));
+ if(vscode.extensions?.getExtension(legacyId))void vscode.window.showInformationMessage('检测到旧版网关扩展。请使用一次性迁移助手，不要先卸载旧版。','迁移说明').then(choice=>{if(choice)void vscode.commands.executeCommand('jiangyx.gatewaySync.migrate');});
+ let ticking=false;const tick=async()=>{if(competing||busy||ticking)return;ticking=true;try{for(const id of store.providers.map(p=>p.id)){const p=store.providers.find(p=>p.id===id);if(p?.automatic&&!p.rotation&&(!p.lastRefresh||Date.now()-Date.parse(p.lastRefresh)>p.interval*60000)){busy=true;try{await refresh(p);}catch(e){output.appendLine(errorText(e));}finally{busy=false;operation=undefined;state();}}}}finally{ticking=false;}};
  const timer=setInterval(()=>void tick(),60000);const startup=setTimeout(()=>void tick(),3000);
  context.subscriptions.push({dispose(){clearInterval(timer);clearTimeout(startup);cancel?.abort();panel?.dispose();}});
  // Isolated integration harness calls the same handlers; unavailable as a user command.

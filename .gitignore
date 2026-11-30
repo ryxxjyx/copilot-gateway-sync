@@ -1,12 +1,7 @@
-node_modules/
-dist/
-deliverables/
-.vscode-test/
+node_modules
+.vscode-test
 *.vsix
 *.log
 integration-user*
-coverage/
+coverage
 .env*
-*.tsbuildinfo
-.DS_Store
-Thumbs.db

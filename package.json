@@ -2,7 +2,7 @@
   "name": "copilot-gateway-sync",
   "displayName": "Copilot 网关模型同步",
   "description": "通用网关模型管理、选择增删、完整能力检测与思维级别配置。",
-  "version": "0.4.5",
+  "version": "0.4.8",
   "publisher": "jiangyx",
   "repository": {
     "type": "git",
@@ -16,18 +16,41 @@
   "engines": {
     "vscode": "^1.80.0"
   },
-  "categories": ["Other"],
-  "extensionKind": ["ui"],
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
   "main": "./dist/extension.js",
-  "activationEvents": ["onCommand:gatewaySync.open", "onCommand:gatewaySync.sync", "onStartupFinished"],
+  "activationEvents": [
+    "onCommand:gatewaySync.open",
+    "onCommand:gatewaySync.sync",
+    "onStartupFinished"
+  ],
   "contributes": {
-    "commands": [{
-      "command": "gatewaySync.open",
-      "title": "Copilot: 打开网关模型同步"
-    }, {
-      "command": "gatewaySync.sync",
-      "title": "Copilot: 立即同步网关模型"
-    }],
+    "commands": [
+      {
+        "command": "gatewaySync.open",
+        "title": "Copilot: 打开网关模型同步"
+      },
+      {
+        "command": "gatewaySync.sync",
+        "title": "Copilot: 立即同步网关模型"
+      },
+      {
+        "command": "jiangyx.gatewaySync.migrate",
+        "title": "Copilot: 从旧版迁移网关 / 继续迁移"
+      },
+      {
+        "command": "jiangyx.gatewaySync.recover",
+        "title": "Copilot: 恢复未完成的网关切换"
+      },
+      {
+        "command": "jiangyx.gatewaySync.rebuild",
+        "title": "Copilot: 从本地记录重建 Copilot 配置"
+      }
+    ],
     "configuration": {
       "title": "Copilot 网关模型同步",
       "properties": {

@@ -2,7 +2,7 @@ const vscode=require('vscode'),http=require('node:http'),fs=require('node:fs'),a
 exports.run=async function(){
  const report={vscode:vscode.version},wait=ms=>new Promise(r=>setTimeout(r,ms));let server;
  try{
-  const ext=vscode.extensions.getExtension('jiangyx.copilot-gateway-sync');assert(ext);assert.equal(ext.packageJSON.version,'0.4.5');const api=await ext.activate();report.activated=ext.isActive;report.version=ext.packageJSON.version;
+  const ext=vscode.extensions.getExtension('jiangyx.copilot-gateway-sync');assert(ext);assert.equal(ext.packageJSON.version,'0.4.8');const api=await ext.activate();report.activated=ext.isActive;report.version=ext.packageJSON.version;
   const panelTabs=()=>vscode.window.tabGroups.all.flatMap(g=>g.tabs).filter(t=>t.label==='网关模型管理');
   const description=ext.packageJSON.contributes.configuration.properties['gatewaySync.intervalMinutes'].markdownDescription;assert(description.includes('(command:gatewaySync.open)'));report.settingsCommandLink=true;
   await vscode.commands.executeCommand('gatewaySync.open');await wait(1000);report.panelOpened=panelTabs().length===1;assert(report.panelOpened);
@@ -26,6 +26,10 @@ exports.run=async function(){
    delay=600;const before=count;const task=call({type:'detect',id,ids:['a','b','c','d']});for(let i=0;i<100&&count===before;i++)await wait(10);assert(count>before);assert.equal((await api.dispatch({type:'probe',id,ids:['a']})).ok,false);await call({type:'cancel'});await task;
    const cancelled=api.diagnostics();assert.equal(cancelled.busy,false);assert(cancelled.progress.skipped>0);assert.equal(cancelled.progress.completed+cancelled.progress.skipped+cancelled.progress.omitted,56);report.cancelled={started:count-before,skipped:cancelled.progress.skipped};report.reentryRejected=true;
    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');await wait(200);await vscode.commands.executeCommand('gatewaySync.open');await wait(500);report.reopened=vscode.window.tabGroups.all.some(g=>g.tabs.some(t=>t.label==='网关模型管理'));assert(report.reopened);
+   // Real extension host and SecretStorage, no Copilot service or real credentials.
+   const rotateInput={...api.state().providers[0],type:'save',id,apiKey:'fake-local-rotated'};await call(rotateInput);assert(api.state().providers[0].keySlot);assert(!api.state().providers[0].rotation);report.unboundKeyRotated=true;
+   let received;const second=http.createServer((req,res)=>{received=req.headers.authorization;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'a'},{id:'b'}]}));});
+   try{await new Promise(r=>second.listen(0,'127.0.0.1',r));const baseUrl=`http://127.0.0.1:${second.address().port}/v1`;assert.equal((await api.dispatch({...rotateInput,baseUrl,apiKey:''})).ok,false);assert.equal(received,undefined);await call({...rotateInput,baseUrl,apiKey:'second-host-test'});assert.equal(received,'Bearer second-host-test');await call({type:'refresh',id});assert.equal(received,'Bearer second-host-test');report.unboundAddressRotated=true;}finally{second.closeAllConnections();second.close();}
    const requestCount=count;await call({type:'deleteProvider',id});assert.equal(api.state().providers.length,0);assert.equal(api.state().activeId,undefined);assert.equal(count,requestCount);report.providerDeletedWithoutGateway=true;
   }else{report.installedProductionMode=true;assert.equal(api,undefined);}
  }catch(e){report.error=String(e.stack||e);throw e;}
