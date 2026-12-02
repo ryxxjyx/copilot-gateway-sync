@@ -4,7 +4,7 @@ import {installRuntimeCompatibility} from '../src/core/runtime';
 const {satisfies}=require('semver');
 test('Marketplace identity and links match the release and isolated host',()=>{
  const pkg=JSON.parse(readFileSync(__dirname+'/../package.json','utf8'));
- expect(pkg.publisher).toBe('jiangyx');expect(pkg.name).toBe('copilot-gateway-sync');expect(pkg.version).toBe('0.4.9');
+ expect(pkg.publisher).toBe('jiangyx');expect(pkg.name).toBe('copilot-gateway-sync');expect(pkg.version).toBe('0.4.10');
  expect(pkg.repository).toEqual({type:'git',url:'https://github.com/ryxxjyx/copilot-gateway-sync.git'});
  expect(pkg.homepage).toBe('https://github.com/ryxxjyx/copilot-gateway-sync#readme');
  expect(pkg.bugs.url).toBe('https://github.com/ryxxjyx/copilot-gateway-sync/issues');
