@@ -3,7 +3,7 @@ import {DEFAULT_TEMPLATE} from '../src/core/models';
 import {mkdtempSync,writeFileSync,readFileSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-mock.module('vscode',()=>({Uri:{file:(fsPath:string)=>({fsPath})},extensions:{getExtension:()=>undefined},ExtensionMode:{Production:1,Development:2,Test:3},ProgressLocation:{Notification:15},window:{withProgress:async(_:any,fn:any)=>fn({report(){}},{onCancellationRequested:()=>({dispose(){}})}),createOutputChannel:()=>({appendLine(){},dispose(){}})},commands:{registerCommand:()=>({dispose(){}})},workspace:{textDocuments:[]}}));
+mock.module('vscode',()=>({env:{remoteName:undefined},Uri:{file:(fsPath:string)=>({fsPath})},extensions:{getExtension:()=>undefined},ExtensionMode:{Production:1,Development:2,Test:3},ProgressLocation:{Notification:15},window:{withProgress:async(_:any,fn:any)=>fn({report(){}},{onCancellationRequested:()=>({dispose(){}})}),createOutputChannel:()=>({appendLine(){},dispose(){}})},commands:{registerCommand:()=>({dispose(){}})},workspace:{textDocuments:[]}}));
 const {activate}=require('../src/extension') as typeof import('../src/extension');
 function setup(bound=false){const data=new Map<string,any>();const p={id:'p',name:'mock',baseUrl:'http://127.0.0.1',source:'models',automatic:false,interval:60,httpApproved:true,template:DEFAULT_TEMPLATE,templateConfirmed:false,models:[{id:'a',name:'a',source:'user-template'}],overrides:{},selected:bound?['a']:[],owned:[],...(bound?{binding:{file:'Z:/nonexistent-local-test/chatLanguageModels.json',group:'test',reference:'${input:chat.lm.secret.fake}'}}:{})};data.set('store.v2',{activeId:'p',providers:[p]});
  const secrets=new Map([['key.p','fake-local']]);const deletedKeys:string[]=[];let failSecretDelete=false;
@@ -109,15 +109,67 @@ test('legacy helper install is explicit, digest-checked and local; decline/failu
  try{vs.extensions.getExtension=(id:string)=>{expect(id).toBe(legacyId);return present?{packageJSON:{}}:undefined;};vs.window.showInformationMessage=()=>new Promise(()=>{});vs.window.showWarningMessage=async()=>{asked++;return allow?'继续':undefined;};vs.commands.executeCommand=async(cmd:string,uri:any)=>{expect(cmd).toBe('workbench.extensions.installExtension');expect(uri.fsPath).toBe(file);installs++;throw Error('policy denied');};
  await run();expect(asked).toBe(0);present=true;await run();expect(installs).toBe(0);allow=true;await expect(run()).rejects.toThrow('policy denied');expect(installs).toBe(1);writeFileSync(file,'changed');await expect(run()).rejects.toThrow('校验');expect(installs).toBe(1);
  }finally{[vs.extensions.getExtension,vs.window.showWarningMessage,vs.window.showInformationMessage,vs.commands.executeCommand]=saved;rmSync(dir,{recursive:true,force:true});}
+});
+
+for(const scenario of ['group only','edited model','edited comment','disk changed','save false'] as const){
+ test(`unbound apply after native group creation: ${scenario}`,async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'gateway-native-group-')),file=join(dir,'chatLanguageModels.json');
+  const manual={name:'manual',models:[{id:'keep'}]},reference='${input:chat.lm.secret.new}';
+  const original='// keep this comment\n['+JSON.stringify(manual)+']';
+  const external=original.replace('keep this comment','external change');
+  writeFileSync(file,original);
+  const vs=require('vscode'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments];
+  const open='workbench.action.openLanguageModelsJson',add='lm.addLanguageModelsProviderGroup';
+  let text=original,groupName='',nativeCalls=0;
+  const savedTexts:string[]=[];
+  const doc={uri:{scheme:'file',fsPath:file},isDirty:false,getText:()=>text,save:async()=>{
+   savedTexts.push(text);
+   if(scenario==='save false')return false;
+   writeFileSync(file,text);doc.isDirty=false;return true;
+  }};
+  const s=setup();s.data.get('store.v2').providers[0].templateConfirmed=true;
+  const h=s.open();try{
+   vs.window.activeTextEditor=undefined;vs.workspace.textDocuments=[doc];
+   vs.commands.getCommands=async()=>[open,add];
+   vs.commands.executeCommand=async(cmd:string,arg:any)=>{
+    if(cmd===open){vs.window.activeTextEditor={document:doc};return;}
+    expect(cmd).toBe(add);nativeCalls++;groupName=arg.name;
+    text=original.slice(0,-1)+','+JSON.stringify({...arg,apiKey:reference})+']';
+    if(scenario==='edited model')text=text.replace('"id":"keep"','"id":"changed"');
+    if(scenario==='edited comment')text=text.replace('keep this comment','user comment');
+    if(scenario==='disk changed')writeFileSync(file,external);
+    doc.isDirty=true;
+   };
+   h.api.setConfirmForTest(async()=>true);
+   const result=await h.api.dispatch({type:'apply',id:'p',ids:['a']});
+   expect(nativeCalls).toBe(1);
+   expect(savedTexts).toEqual(scenario==='group only'||scenario==='save false'?[text]:[]);
+   const disk=readFileSync(file,'utf8'),provider=h.api.state().providers[0];
+   if(scenario==='group only'){
+    expect(result.error).toBeUndefined();expect(result.ok).toBe(true);
+    const {decode}=require('../src/core/sync');
+    expect(decode(savedTexts[0])[1].models).toEqual([]);
+    const [preserved,created]=decode(disk);expect(preserved).toEqual(manual);expect(disk).toContain('// keep this comment');
+    expect(created.models.map((m:any)=>m.id)).toEqual(['a']);expect(created.apiKey).toBe(reference);
+    expect(provider.binding).toEqual({file,group:groupName,reference});expect(provider.owned).toEqual(['a']);
+   }else{
+    expect(result.ok).toBe(false);expect(doc.isDirty).toBe(true);
+    expect(disk).toBe(scenario==='disk changed'?external:original);
+    expect(provider.binding).toBeUndefined();expect(provider.owned).toEqual([]);
+   }
+  }finally{h.close();[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
  });
+}
 
-test('unbound apply saves unchanged dirty editor before creating group',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'gateway-unbound-')),file=join(dir,'chatLanguageModels.json'),s=setup(),vs=require('vscode'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments];const original=JSON.stringify([{name:'manual',models:[]}]);writeFileSync(file,original);let saves=0,native=0,pending=original;const doc:any={uri:{scheme:'file',fsPath:file},isDirty:false,getText:()=>pending,save:async()=>{saves++;writeFileSync(file,pending);doc.isDirty=false;return true;}};
- try{vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson','lm.addLanguageModelsProviderGroup'];vs.commands.executeCommand=async(cmd:string,arg:any)=>{if(cmd==='workbench.action.openLanguageModelsJson')vs.window.activeTextEditor={document:doc};else{native++;pending=JSON.stringify([{name:'manual',models:[]},{...arg,apiKey:'${input:chat.lm.secret.new}',models:[]}]);doc.isDirty=true;}};vs.window.activeTextEditor={document:doc};vs.workspace.textDocuments=[doc];const p=s.data.get('store.v2').providers[0];p.templateConfirmed=true;const h=s.open();h.api.setConfirmForTest(async()=>true);try{const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.ok).toBe(true);expect(saves).toBe(1);expect(native).toBe(1);expect(JSON.parse(readFileSync(file,'utf8'))[1].models[0].id).toBe('a');}finally{h.close();}}finally{vs.commands.getCommands=saved[0];vs.commands.executeCommand=saved[1];vs.window.activeTextEditor=saved[2];vs.workspace.textDocuments=saved[3];rmSync(dir,{recursive:true,force:true});}
+test('SSH apply creates a named profile model file without changing the default profile',async()=>{
+ const vs=require('vscode'),s=setup(true),p=s.data.get('store.v2').providers[0],dir=mkdtempSync(join(tmpdir(),'gateway-ssh-')),base=join(dir,'chatLanguageModels.json'),profile=join(dir,'profiles','ssh'),target=join(profile,'chatLanguageModels.json');
+ require('fs').mkdirSync(profile,{recursive:true});p.templateConfirmed=true;p.owned=['a'];p.binding.file=base;p.baseUrl='http://127.0.0.1/v1';const original=JSON.stringify([{name:p.binding.group,vendor:'customendpoint',apiKey:p.binding.reference,models:[]}]);writeFileSync(base,original);
+ const saved=[vs.env.remoteName,vs.commands.executeCommand,vs.commands.getCommands,vs.window.activeTextEditor,vs.workspace.textDocuments];const doc={uri:{scheme:'vscode-userdata',fsPath:target},isDirty:false,getText:()=>require('fs').existsSync(target)?readFileSync(target,'utf8'):''};let adds=0;
+ vs.env.remoteName='ssh-remote';vs.workspace.textDocuments=[doc];vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson','lm.addLanguageModelsProviderGroup'];vs.commands.executeCommand=async(cmd:string,arg:any)=>{if(cmd==='workbench.action.openLanguageModelsJson')vs.window.activeTextEditor={document:doc};else{adds++;writeFileSync(target,JSON.stringify([...JSON.parse(readFileSync(target,'utf8')),{...arg,apiKey:'${input:chat.lm.secret.ssh}'}]));}};
+ const h=s.open();try{h.api.setConfirmForTest(async()=>true);for(let i=0;i<2;i++){const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.error).toBeUndefined();expect(readFileSync(base,'utf8')).toBe(original);expect(JSON.parse(readFileSync(target,'utf8'))[0].models[0].id).toBe('a');}expect(adds).toBe(1);const sshBytes=readFileSync(target,'utf8');vs.env.remoteName=undefined;doc.uri.fsPath=base;const back=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(back.error).toBeUndefined();expect(adds).toBe(1);expect(readFileSync(target,'utf8')).toBe(sshBytes);expect(JSON.parse(readFileSync(base,'utf8'))[0].apiKey).toBe(p.binding.reference);}finally{h.close();[vs.env.remoteName,vs.commands.executeCommand,vs.commands.getCommands,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
 });
 
-test('unbound apply refuses unrelated dirty edits, disk changes, and failed save',async()=>{
- for(const mode of ['edit','disk','save'] as const){const dir=mkdtempSync(join(tmpdir(),'gateway-unbound-guard-')),file=join(dir,'chatLanguageModels.json'),s=setup(),vs=require('vscode'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments];const original='// header\n[{"name":"manual","models":[]}]';writeFileSync(file,original);let native=0;const doc:any={uri:{scheme:'file',fsPath:file},isDirty:true,getText:()=>mode==='edit'?original.replace('header','changed'):original,save:async()=>mode!=='save'};
- try{vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson','lm.addLanguageModelsProviderGroup'];vs.commands.executeCommand=async(cmd:string)=>{if(cmd==='workbench.action.openLanguageModelsJson')vs.window.activeTextEditor={document:doc};else native++;};vs.window.activeTextEditor={document:doc};vs.workspace.textDocuments=[doc];if(mode==='disk')writeFileSync(file,'// disk\n[]');const p=s.data.get('store.v2').providers[0];p.templateConfirmed=true;const h=s.open();h.api.setConfirmForTest(async()=>true);try{const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.ok).toBe(false);expect(native).toBe(0);expect(h.api.state().providers[0].selected).toEqual([]);}finally{h.close();}}finally{vs.commands.getCommands=saved[0];vs.commands.executeCommand=saved[1];vs.window.activeTextEditor=saved[2];vs.workspace.textDocuments=saved[3];rmSync(dir,{recursive:true,force:true});}}
+test('model file discovery refuses SSH-authority documents without creating any local file',async()=>{
+ const vs=require('vscode'),dir=mkdtempSync(join(tmpdir(),'gateway-remote-uri-')),file=join(dir,'chatLanguageModels.json'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor];
+ try{vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson'];vs.commands.executeCommand=async()=>{};for(const scheme of ['vscode-remote','file']){vs.window.activeTextEditor={document:{uri:{scheme,authority:'ssh-remote+test',fsPath:file},isDirty:false,getText:()=>''}};await expect(require('../src/vscode/bridge').activeModelFile(true)).rejects.toThrow('未访问远程路径');expect(require('fs').existsSync(file)).toBe(false);}}finally{[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor]=saved;rmSync(dir,{recursive:true,force:true});}
 });
-

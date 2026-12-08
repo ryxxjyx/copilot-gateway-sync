@@ -7,19 +7,25 @@ import {Provider} from './storage';
 import {backup,atomicWrite,withFileLock} from '../core/files';
 import {decode,reconcile} from '../core/sync';
 const secretRef=(value:any)=>typeof value==='string'&&/^\$\{input:chat\.lm\.secret\.[^}]+\}$/.test(value);
-export async function activeModelFile():Promise<string>{
+export async function activeModelFile(createIfMissing=false):Promise<string>{
  const commands=await vscode.commands.getCommands(true);
  if(!commands.includes('workbench.action.openLanguageModelsJson'))throw Error('当前VS Code缺少模型配置命令，请使用受支持的桌面版本');
  await vscode.commands.executeCommand('workbench.action.openLanguageModelsJson');
  let doc=vscode.window.activeTextEditor?.document;
  for(let attempt=0;attempt<40;attempt++){
   doc=vscode.window.activeTextEditor?.document;
-  if(doc&&['file','vscode-userdata'].includes(doc.uri.scheme)&&path.basename(doc.uri.fsPath)==='chatLanguageModels.json')break;
+  if(doc&&path.basename(doc.uri.fsPath)==='chatLanguageModels.json'){if(!['file','vscode-userdata'].includes(doc.uri.scheme)||doc.uri.authority)throw Error('模型配置不是当前本机 Profile 文件（'+doc.uri.scheme+'）；未访问远程路径');break;}
   await new Promise(resolve=>setTimeout(resolve,100));
  }
  if(!doc||!['file','vscode-userdata'].includes(doc.uri.scheme)||path.basename(doc.uri.fsPath)!=='chatLanguageModels.json')throw Error('未能确定当前profile的模型配置文件，请先在VS Code打开“语言模型(JSON)”');
  if(doc.isDirty)throw Error('模型配置有未保存编辑，请先保存或撤销');
- return doc.uri.fsPath;
+ const file=doc.uri.fsPath;
+ if(doc.uri.authority||!path.isAbsolute(file))throw Error('当前模型配置不是可验证的本机 Profile 文件；未访问远程路径');
+ if(createIfMissing&&!fs.existsSync(file)){
+  if(!emptyModelFile(doc.getText()))throw Error('模型文档尚未落盘且不为空，请先保存');
+  fs.writeFileSync(file,'[]\n',{flag:'wx'});
+ }
+ return file;
 }
 function checkDirty(file:string){if(vscode.workspace.textDocuments.some(d=>['file','vscode-userdata'].includes(d.uri.scheme)&&d.uri.fsPath.toLowerCase()===file.toLowerCase()&&d.isDirty))throw Error('模型配置文件有未保存更改，请先处理');}
 export interface RemoveProviderResult{groupRemoved:boolean;apiKeyRetained:boolean;reason?:string;}
@@ -63,8 +69,9 @@ async function awaitCreatedGroup(file:string,original:string,group:string){
  }
  throw Error('未在当前profile找到安全密钥引用，已停止；请检查模型配置');
 }
-export async function applyProvider(provider:Provider,key:string,wanted:any[],stage?:{group:string;file:string}):Promise<Provider>{
- const file=provider.binding?.file??stage?.file??await activeModelFile();checkDirty(file);
+export async function applyProvider(provider:Provider,key:string,wanted:any[],stage?:{group:string;file:string},targetFile?:string):Promise<Provider>{
+ const file=provider.binding?.file??stage?.file??targetFile??await activeModelFile();
+ if(targetFile&&(file!==targetFile||await activeModelFile()!==file))throw Error('应用前当前 Profile 已改变，未写入');checkDirty(file);
  return withFileLock(file,async()=>{
   let binding=provider.binding;
   if(!binding){
@@ -87,14 +94,14 @@ export async function applyProvider(provider:Provider,key:string,wanted:any[],st
  });
 }
 
-export async function recoverForApply(p:Provider,providers:()=>Provider[]){
+export async function recoverForApply(p:Provider,providers:()=>Provider[],targetFile?:string){
  // If the host lacks this command, let normal application report it and retain the local selection.
  if(!p.binding&&!(await vscode.commands.getCommands(true)).includes('workbench.action.openLanguageModelsJson'))return false;
- const file=p.binding?.file??await activeModelFile();checkDirty(file);
+ const file=targetFile??p.binding?.file??await activeModelFile(true);if(targetFile&&p.binding&&p.binding.file!==file)throw Error('恢复目标与当前 Profile 不一致');checkDirty(file);
  const raw=fs.readFileSync(file,'utf8');if(!emptyModelFile(raw)){decode(raw);return false;}
  if(await activeModelFile()!==file)throw Error('当前 profile 与待恢复绑定不一致');
  return recoverFile(file,providers,()=>checkDirty(file),async()=>true,activeModelFile);
 }
-export async function rebuild(providers:()=>Provider[],confirm:(text:string)=>Promise<boolean>){
- const file=await activeModelFile();return recoverFile(file,providers,()=>checkDirty(file),confirm,activeModelFile);
+export async function rebuild(providers:(file:string)=>Provider[],confirm:(text:string)=>Promise<boolean>){
+ const file=await activeModelFile();return recoverFile(file,()=>providers(file),()=>checkDirty(file),confirm,activeModelFile);
 }

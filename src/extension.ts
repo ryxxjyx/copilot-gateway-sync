@@ -6,7 +6,8 @@ import {randomUUID} from 'node:crypto';
 import {fetchGatewayModels,errorText} from './core/gateway';
 import {normalizeBaseUrl,validateCapabilities,DEFAULT_TEMPLATE,copilotModel,effectiveCapabilities,validId,gatewayLimits,withGatewayLimits} from './core/models';
 import {Provider,Store} from './vscode/storage';
-import {applyProvider,removeProviderModels,rebuild,recoverForApply} from './vscode/bridge';
+import {applyProvider,removeProviderModels,rebuild,recoverForApply,activeModelFile} from './vscode/bridge';
+import {snapshotFromUri,scopedProviders,profileEntry,applyProfileEntry,rememberProfile,sameProfile,ProfileSnapshot} from './core/profile';
 import {probeCount,FullResult} from './core/probe';
 import {runProbeBatch,BatchProgress} from './core/probe-runner';
 import {runDetection,DetectionProgress,DetectionResult} from './core/detection-runner';
@@ -30,11 +31,21 @@ export function activate(context:vscode.ExtensionContext){
  let confirmHook:undefined|((text:string)=>Promise<boolean>);
  const requested=async(text:string)=>confirmHook?confirmHook(text):await vscode.window.showWarningMessage(text,{modal:true},'继续')==='继续';
  const withProgress=async<T>(title:string,task:(reporter:any,token:any)=>Promise<T>):Promise<T>=>{const fn=(vscode.window as any).withProgress;if(typeof fn!=='function')return task({report(){}},{isCancellationRequested:false,onCancellationRequested:()=>({dispose(){}})});const loc=(vscode.ProgressLocation as any)?.Notification??(vscode.ProgressLocation as any)?.Window??15;return fn.call(vscode.window,{location:loc,title,cancellable:true},task);};
- const sync=async(p:Provider)=>{
+ const currentProfile=async(create=false)=>snapshotFromUri({scheme:'file',fsPath:await activeModelFile(create)});
+ let verifiedFile:string|undefined;
+ const profileScoped=(p:Provider,snapshot:ProfileSnapshot):Provider=>{
+  if(sameProfile(p.binding,snapshot))return p;
+  if(!p.binding&&!p.profileBindings)return p;
+  const profiles={...p.profileBindings};if(p.binding)profiles[snapshotFromUri({scheme:'file',fsPath:p.binding.file}).key]=profileEntry(p);
+  return applyProfileEntry({...p,profileBindings:profiles},profiles[snapshot.key]);
+ };
+ const ensureBindingActive=(p:Provider)=>{if(p.binding&&(vscode.env?.remoteName||p.profileBindings)&&verifiedFile!==p.binding.file)throw Error('请先在当前 Profile 点击应用以确认目标文件');};
+ const sync=async(p:Provider,targetFile?:string)=>{
+  if(!targetFile)ensureBindingActive(p);
   if(!p.selected.length&&!p.binding)return {...p,syncError:undefined};
   const chosen=p.selected.map(id=>{const m=p.models.find(m=>m.id===id);if(!m)throw Error('所选模型缺少缓存，请刷新列表');return copilotModel(p.baseUrl,m,p.template,p.overrides[id]);});
   stage('正在写入 Copilot 模型配置');
-  return {...await applyProvider(p,await keyFor(p),chosen),syncError:undefined};
+  return {...await applyProvider(p,await keyFor(p),chosen,undefined,targetFile),syncError:undefined};
  };
  const replace=async(p:Provider)=>{const next={...store,providers:store.providers.map(e=>e.id===p.id?p:e)};await context.globalState.update('store.v2',next);store=next;};
  const invalidate=(id:string)=>{delete results[id];delete comparisons[id];delete detections[id];if(progress?.providerId===id)progress=undefined;};
@@ -66,7 +77,7 @@ export function activate(context:vscode.ExtensionContext){
   if(busy)throw Error('操作进行中，请稍候');busy=true;feedback=undefined;operation={label:'正在处理',startedAt:Date.now()};state();
   try{
    if(m.type==='migrate'){await migrate(context,()=>store,async p=>{const next={...store,providers:[...store.providers,p]};await context.globalState.update('store.v2',next);store=next;},async(p,key)=>{await replace(p);await context.secrets.store(p.rotation!.slot,key);await finishRotation(p);},replace);return;}
-   if(m.type==='rebuild'){const done=await rebuild(()=>store.providers,requested);feedback={message:done?'已重建 Copilot 配置':'已取消重建',error:false};return;}
+   if(m.type==='rebuild'){const done=await rebuild(file=>store.providers.map(p=>profileScoped(p,snapshotFromUri({scheme:'file',fsPath:file}))),requested);feedback={message:done?'已重建 Copilot 配置':'已取消重建',error:false};return;}
    if(m.id&&find(m.id).importDraft&&!['recover','deleteProvider'].includes(m.type))throw Error('请通过迁移命令继续，或删除未绑定草稿');
    if(m.id&&find(m.id).rotation&&m.type!=='recover')throw Error('切换待处理：请运行命令 Copilot: 恢复未完成的网关切换');
    if(m.type==='recover'){
@@ -157,8 +168,11 @@ export function activate(context:vscode.ExtensionContext){
      if(!applied.length)throw Error('没有可应用的模型。\n'+skipped.join('\n'));
      if(!(await requested(`若当前模型配置为空，将先备份并恢复本地受管组（不恢复手写条目）。
 将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
-     const restored=await recoverForApply(p,()=>store.providers);
-     try{await saveLocal({...p,overrides,selected:[...new Set([...p.selected,...applied])]});}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
+     const needsProfile=!!(vscode.env?.remoteName||p.profileBindings);const snapshot=needsProfile?await currentProfile(true):undefined;
+     const scoped=snapshot?profileScoped(p,snapshot):p;if(snapshot)verifiedFile=snapshot.file;
+     const restored=await recoverForApply(scoped,()=>snapshot?store.providers.map(other=>profileScoped(other,snapshot)):store.providers,snapshot?.file);
+     const next={...scoped,overrides,selected:[...new Set([...scoped.selected,...applied])]};
+     try{if(!snapshot)await saveLocal(next);else{const updated=rememberProfile(await sync(next,snapshot.file),snapshot);await replace({...updated,profileBindings:{...updated.profileBindings,[snapshot.key]:profileEntry(updated)}});}}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
      feedback={message:`${restored?'已从本地记录重建配置；':''}已应用${applied.length}个模型；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
     }
    }else if(m.type==='probePreferences'){
