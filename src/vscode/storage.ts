@@ -5,6 +5,7 @@ export interface Provider {
  automatic:boolean;interval:number;httpApproved:boolean;template:Capabilities;templateConfirmed:boolean;
  overrides:Record<string,Capabilities>;models:Model[];selected:string[];owned:string[];
  importDraft?:boolean; importConfirmed?:boolean; keySlot?:string; migration?:string; rotation?:Rotation;
+ archivedModels?:Model[];catalogDelta?:{added:string[];removed:string[]};
  binding?:Binding;lastRefresh?:string;error?:string;syncError?:string;
  profileBindings?:Record<string,{binding?:Binding;selected:string[];owned:string[]}>;
 }

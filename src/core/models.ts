@@ -24,11 +24,12 @@ export function validateCapabilities(c: any): Capabilities {
   if(c.maxInputTokens!==undefined && (!Number.isSafeInteger(c.maxInputTokens)||c.maxInputTokens<1||c.maxInputTokens>c.contextWindow))throw Error('输入上限必须为正整数且不超过总上下文');
   return {apiType:c.apiType,toolCalling:c.toolCalling,vision:c.vision,thinking:c.thinking,contextWindow:c.contextWindow,maxOutputTokens:c.maxOutputTokens,...(c.maxInputTokens?{maxInputTokens:c.maxInputTokens}:{}),...(effort?.length?{supportsReasoningEffort:[...new Set(effort)] as string[]}: {}),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})};
 }
-export function parseModels(payload:any):Model[] {
+export function parseModels(payload:any,allowEmpty=false):Model[] {
   if (payload?.has_more || payload?.next || payload?.next_page) throw Error('该接口返回分页列表，当前版本要求完整模型列表');
   let entries=payload?.data ?? payload?.models ?? (Array.isArray(payload)?payload:undefined);
+  const explicitArray=Array.isArray(entries);
   if (entries && typeof entries==='object' && !Array.isArray(entries)) entries=Object.entries(entries).map(([id,m]:any)=>({...(m&&typeof m==='object'?m:{}),id}));
-  if (!Array.isArray(entries) || !entries.length || entries.length>10000) throw Error('网关没有返回有效的模型列表');
+  if (!Array.isArray(entries) || (!entries.length && !(allowEmpty&&explicitArray)) || entries.length>10000) throw Error('网关没有返回有效的模型列表');
   const seen=new Set<string>();
   return entries.map((e:any)=>{
     const entry=typeof e==='string'?{id:e}:e;

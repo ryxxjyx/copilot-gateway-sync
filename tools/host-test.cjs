@@ -2,7 +2,7 @@ const vscode=require('vscode'),http=require('node:http'),fs=require('node:fs'),a
 exports.run=async function(){
  const report={vscode:vscode.version},wait=ms=>new Promise(r=>setTimeout(r,ms));let server;
  try{
-  const ext=vscode.extensions.getExtension('jiangyx.copilot-gateway-sync');assert(ext);assert.equal(ext.packageJSON.version,'0.4.11');const api=await ext.activate();report.activated=ext.isActive;report.version=ext.packageJSON.version;
+  const ext=vscode.extensions.getExtension('jiangyx.copilot-gateway-sync');assert(ext);assert.equal(ext.packageJSON.version,'0.4.14');const api=await ext.activate();report.activated=ext.isActive;report.version=ext.packageJSON.version;
   const panelTabs=()=>vscode.window.tabGroups.all.flatMap(g=>g.tabs).filter(t=>t.label==='网关模型管理');
   const description=ext.packageJSON.contributes.configuration.properties['gatewaySync.intervalMinutes'].markdownDescription;assert(description.includes('(command:gatewaySync.open)'));report.settingsCommandLink=true;
   await vscode.commands.executeCommand('gatewaySync.open');await wait(1000);report.panelOpened=panelTabs().length===1;assert(report.panelOpened);
@@ -13,7 +13,7 @@ exports.run=async function(){
    let count=0,active=0,peak=0,delay=50,listFails=false;const per={},peaks={};
    server=http.createServer(async(req,res)=>{if(req.url==='/v1/models'){if(listFails){res.writeHead(503);res.end();return;}res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'a'},{id:'b'},{id:'c'},{id:'d'}]}));return;}let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);count++;active++;peak=Math.max(peak,active);per[body.model]=(per[body.model]||0)+1;peaks[body.model]=Math.max(peaks[body.model]||0,per[body.model]);await wait(delay);active--;per[body.model]--;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:body.tools?{tool_calls:[{function:{name:'gateway_capability_test',arguments:'{"value":"probe-ok"}'}}]}:{content:raw.includes('image/png')?'blue':'OK'}}]}));});
    await new Promise(r=>server.listen(0,'127.0.0.1',r));api.setConfirmForTest(async()=>true);const call=async m=>{const r=await api.dispatch(m);assert(r.ok,r.error);};
-   assert.deepEqual(api.diagnostics().preferences,{concurrency:32,perModelConcurrency:8,timeoutSeconds:30,forceAllProtocols:false});
+   assert.deepEqual(api.diagnostics().preferences,{concurrency:32,perModelConcurrency:8,timeoutSeconds:10,forceAllProtocols:false});
    await call({type:'save',name:'Loopback only',baseUrl:`http://127.0.0.1:${server.address().port}/v1`,apiKey:'fake-local-test',source:'models',automatic:false,interval:60,template:{apiType:'chat-completions',toolCalling:false,vision:false,thinking:false,contextWindow:32768,maxOutputTokens:4096},templateConfirmed:false});
    const stateBeforeOpen=JSON.stringify(api.state()),diagnosticsBeforeOpen=JSON.stringify(api.diagnostics()),requestsBeforeOpen=count;
    await vscode.commands.executeCommand('gatewaySync.open');await wait(200);assert.equal(panelTabs().length,1);assert.equal(JSON.stringify(api.state()),stateBeforeOpen);assert.equal(JSON.stringify(api.diagnostics()),diagnosticsBeforeOpen);assert.equal(count,requestsBeforeOpen);report.repeatedOpenPreservesState=true;

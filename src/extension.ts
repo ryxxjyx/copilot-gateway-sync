@@ -43,7 +43,7 @@ export function activate(context:vscode.ExtensionContext){
  const sync=async(p:Provider,targetFile?:string)=>{
   if(!targetFile)ensureBindingActive(p);
   if(!p.selected.length&&!p.binding)return {...p,syncError:undefined};
-  const chosen=p.selected.map(id=>{const m=p.models.find(m=>m.id===id);if(!m)throw Error('所选模型缺少缓存，请刷新列表');return copilotModel(p.baseUrl,m,p.template,p.overrides[id]);});
+  const chosen=p.selected.map(id=>{const m=[...p.models,...(p.archivedModels??[])].find(m=>m.id===id);if(!m)throw Error('所选模型缺少缓存，请刷新列表');return copilotModel(p.baseUrl,m,p.template,p.overrides[id]);});
   stage('正在写入 Copilot 模型配置');
   return {...await applyProvider(p,await keyFor(p),chosen,undefined,targetFile),syncError:undefined};
  };
@@ -63,11 +63,33 @@ export function activate(context:vscode.ExtensionContext){
   await replace(committed);invalidate(old.id);await cleanup(committed);
  };
  const saveLocal=async(p:Provider)=>{await replace({...p,syncError:p.selected.length||p.binding?'本地已保存，等待同步':undefined});try{await replace(await sync(p));}catch(e){const message='本地已保存，Copilot未同步：'+errorText(e);await replace({...p,syncError:message});throw Error(message);}};
- const refresh=async(p:Provider)=>{
+ const missingIds=(p:Provider)=>p.catalogDelta?[...new Set([...p.selected,...p.owned])].filter(id=>!p.models.some(m=>m.id===id)):[];
+ const withArchived=(p:Provider)=>({...p,models:[...p.models,...(p.archivedModels??[])]});
+ const refresh=async(p:Provider,interactive=false)=>{
   stage('正在连接网关并获取模型列表');
-  try{const remote=await fetchGatewayModels(p.baseUrl,await keyFor(p),'models');for(const model of remote){const previous=p.models.find(x=>x.id===model.id);if(previous&&JSON.stringify(effectiveCapabilities(previous,p.template,p.overrides[model.id]))!==JSON.stringify(effectiveCapabilities(model,p.template,p.overrides[model.id])))delete results[p.id]?.[model.id];}const missing=p.models.filter(m=>p.selected.includes(m.id)&&!remote.some(r=>r.id===m.id));p={...p,models:[...remote,...missing],lastRefresh:new Date().toISOString(),error:undefined};
-   const next=await sync(p);await replace(next);
-  }catch(e){await replace({...p,error:errorText(e)});throw e;}
+  let remote:Provider['models'];
+  try{remote=await fetchGatewayModels(p.baseUrl,await keyFor(p),'models',undefined,true);}catch(e){await replace({...p,error:errorText(e)});throw e;}
+  const live=new Set(remote.map(m=>m.id)),previous=new Set(p.models.map(m=>m.id));
+  const relevant=new Set([p,...Object.values(p.profileBindings??{})].flatMap(entry=>[...entry.selected,...entry.owned]));
+  const archivedModels=withArchived(p).models.filter(m=>!live.has(m.id)&&relevant.has(m.id));
+  const catalogDelta={added:remote.filter(m=>!previous.has(m.id)).map(m=>m.id),removed:p.models.filter(m=>!live.has(m.id)).map(m=>m.id)};
+  for(const id of catalogDelta.removed){delete results[p.id]?.[id];delete comparisons[p.id]?.[id];delete detections[p.id]?.[id];}
+  p={...p,models:remote,archivedModels,catalogDelta,lastRefresh:new Date().toISOString(),error:undefined};await replace(p);
+  const pending=[...relevant].filter(id=>!live.has(id));
+  if(interactive)feedback={message:`同步完成：${remote.length?`可用模型 ${remote.length} 个`:'网关目录为空'}。${catalogDelta.added.length?' 新增：'+catalogDelta.added.join('、')+'。':''}${catalogDelta.removed.length?' 已不在目录：'+catalogDelta.removed.join('、')+'。':''}${pending.length?' 已应用清单有待移除项，点击“应用”查看并确认。':''}`,error:false};
+  // A background refresh is never authorization to remove a model.
+  if(!missingIds(p).length&&!(p.binding&&(vscode.env?.remoteName||p.profileBindings)&&verifiedFile!==p.binding.file))try{await replace(await sync(p));}catch(e){await replace({...p,syncError:errorText(e)});throw e;}
+ };
+ const detectModels=async(p:Provider,models:Provider['models'],pref:ProbePreferences)=>{
+    await context.globalState.update('probePreferences',pref);
+    const targets=models.map(model=>({model,capabilities:effectiveCapabilities(model,p.template,p.overrides[model.id])})),maximum=targets.reduce((n,t)=>n+6+probeCount(t.capabilities),0);
+    if(!(await requested(`检测${models.length}个模型，最多${maximum}次请求（按需回退协议，复用本轮结果）。全局${pref.concurrency}/同模型${pref.perModelConcurrency}并发，超时${pref.timeoutSeconds}秒；常规128/推理1024输出token，可能计费。高并发可能触发限流，不自动重试。继续？`)))return false;
+    const controller=new AbortController();cancel=controller;state();const key=await keyFor(p);operation=undefined;detections[p.id]??={};comparisons[p.id]??={};results[p.id]??={};
+    await withProgress('统一模型检测',async(reporter,token)=>{const sub=token.onCancellationRequested(()=>controller.abort());let timer:ReturnType<typeof setTimeout>|undefined,last=0,previous=0;const pending:Record<string,DetectionResult>={};
+     const push=()=>{clearTimeout(timer);timer=undefined;last=Date.now();panel?.webview.postMessage({type:'detectionProgress',providerId:p.id,progress,patch:{...pending}});for(const id of Object.keys(pending))delete pending[id];const x=progress as DetectionProgress;const percent=x.total?(x.completed+x.skipped+x.omitted)/x.total*100:0;reporter.report({increment:Math.max(0,percent-previous),message:`已检测${x.completed}，省略${x.omitted}，跳过${x.skipped}，运行${x.running.length}`});previous=percent;};
+     try{await runDetection(p.baseUrl,key,targets,pref,controller.signal,(update,patch)=>{progress={...update,providerId:p.id,timeoutMs:pref.timeoutSeconds*1000};for(const[id,r]of Object.entries(patch)){detections[p.id][id]=r;comparisons[p.id][id]=r.comparison;if(r.full.protocol===r.capabilities.apiType)results[p.id][id]=r.full;else delete results[p.id][id];pending[id]=r;}if(update.finishedAt||Date.now()-last>=100)push();else timer??=setTimeout(push,100-(Date.now()-last));});}finally{clearTimeout(timer);sub.dispose();}
+    });
+    cancel=undefined;state();return !controller.signal.aborted;
  };
  const dispatch=async(m:any)=>{
   if(!m||typeof m.type!=='string')throw Error('请求格式无效');
@@ -77,7 +99,7 @@ export function activate(context:vscode.ExtensionContext){
   if(busy)throw Error('操作进行中，请稍候');busy=true;feedback=undefined;operation={label:'正在处理',startedAt:Date.now()};state();
   try{
    if(m.type==='migrate'){await migrate(context,()=>store,async p=>{const next={...store,providers:[...store.providers,p]};await context.globalState.update('store.v2',next);store=next;},async(p,key)=>{await replace(p);await context.secrets.store(p.rotation!.slot,key);await finishRotation(p);},replace);return;}
-   if(m.type==='rebuild'){const done=await rebuild(file=>store.providers.map(p=>profileScoped(p,snapshotFromUri({scheme:'file',fsPath:file}))),requested);feedback={message:done?'已重建 Copilot 配置':'已取消重建',error:false};return;}
+   if(m.type==='rebuild'){const done=await rebuild(file=>store.providers.map(p=>withArchived(profileScoped(p,snapshotFromUri({scheme:'file',fsPath:file})))),requested);feedback={message:done?'已重建 Copilot 配置':'已取消重建',error:false};return;}
    if(m.id&&find(m.id).importDraft&&!['recover','deleteProvider'].includes(m.type))throw Error('请通过迁移命令继续，或删除未绑定草稿');
    if(m.id&&find(m.id).rotation&&m.type!=='recover')throw Error('切换待处理：请运行命令 Copilot: 恢复未完成的网关切换');
    if(m.type==='recover'){
@@ -126,11 +148,11 @@ export function activate(context:vscode.ExtensionContext){
      delete results[p.id];delete comparisons[p.id];delete detections[p.id];if(progress?.providerId===p.id)progress=undefined;
      feedback={message:`已删除供应商“${p.name}”及本扩展API Key，自动刷新已停止。${cleanup.groupRemoved?'Copilot空管理组及apiKey配置引用已删除。':cleanup.reason??''}`,error:false};
     }catch(e){throw Error(`删除未完成：${phase}。供应商记录保留，可排除问题后重试删除。${errorText(e)}`);}
-   }else if(m.type==='refresh'){await refresh(find(m.id));}
+   }else if(m.type==='refresh'){await refresh(find(m.id),true);}
    else if(m.type==='selection'){
-    const p=find(m.id);if(!Array.isArray(m.ids)||!m.ids.every(validId))throw Error('模型选择格式无效');const ids=[...new Set<string>(m.ids)];if(ids.some(id=>!p.models.some(x=>x.id===id)))throw Error('模型不在缓存列表中');
+    const p=find(m.id);if(!Array.isArray(m.ids)||!m.ids.every(validId))throw Error('模型选择格式无效');const ids=[...new Set<string>([...m.ids,...missingIds(p).filter(id=>p.selected.includes(id))])];if(m.ids.some((id:string)=>!p.models.some(x=>x.id===id)))throw Error('模型不在缓存列表中');
     if(ids.length===0&&p.selected.length&&!(await requested('将从Copilot移除本扩展已添加的全部模型，继续？')))throw Error('已取消');
-    if(ids.some(id=>!p.models.find(x=>x.id===id)?.capabilities&&!p.overrides[id])&&!p.templateConfirmed)throw Error('请先在连接设置中确认能力模板（这些参数不是网关实测结果）');
+    if(m.ids.some((id:string)=>!p.models.find(x=>x.id===id)?.capabilities&&!p.overrides[id])&&!p.templateConfirmed)throw Error('请先在连接设置中确认能力模板（这些参数不是网关实测结果）');
     const updated=await sync({...p,selected:ids});await replace(updated);
    }else if(m.type==='saveTemplate'){
     const p=find(m.id),template=validateCapabilities(m.template);delete results[p.id];await saveLocal({...p,template,templateConfirmed:!!m.templateConfirmed});
@@ -153,27 +175,25 @@ export function activate(context:vscode.ExtensionContext){
     if(!(await requested(`对当前供应商${applied.length}个模型应用网关声明上限（非实测），只替换网关已提供字段，覆盖对应手动限制。\n${preview.join('\n')}\n保留${skipped.length}项：${skipped.join('、')||'无'}。继续？`)))throw Error('已取消');
     delete results[p.id];await saveLocal({...p,overrides});
    }else if(m.type==='detect'){
-    const p=find(m.id),models=p.models.filter(x=>Array.isArray(m.ids)&&m.ids.includes(x.id));if(!models.length)throw Error('未选择模型');const pref=validatePreferences(m.preferences??preferences());await context.globalState.update('probePreferences',pref);
-    const targets=models.map(model=>({model,capabilities:effectiveCapabilities(model,p.template,p.overrides[model.id])})),maximum=targets.reduce((n,t)=>n+6+probeCount(t.capabilities),0);
-    if(!(await requested(`检测${models.length}个模型，最多${maximum}次请求（按需回退协议，复用本轮结果）。全局${pref.concurrency}/同模型${pref.perModelConcurrency}并发，超时${pref.timeoutSeconds}秒；常规128/推理1024输出token，可能计费。高并发可能触发限流，不自动重试。继续？`)))return;
-    cancel=new AbortController();state();const key=await keyFor(p);operation=undefined;detections[p.id]??={};comparisons[p.id]??={};results[p.id]??={};
-    await withProgress('统一模型检测',async(reporter,token)=>{const sub=token.onCancellationRequested(()=>cancel?.abort());let timer:ReturnType<typeof setTimeout>|undefined,last=0,previous=0;const pending:Record<string,DetectionResult>={};
-     const push=()=>{clearTimeout(timer);timer=undefined;last=Date.now();panel?.webview.postMessage({type:'detectionProgress',providerId:p.id,progress,patch:{...pending}});for(const id of Object.keys(pending))delete pending[id];const x=progress as DetectionProgress;const percent=x.total?(x.completed+x.skipped+x.omitted)/x.total*100:0;reporter.report({increment:Math.max(0,percent-previous),message:`已检测${x.completed}，省略${x.omitted}，跳过${x.skipped}，运行${x.running.length}`});previous=percent;};
-     try{await runDetection(p.baseUrl,key,targets,pref,cancel!.signal,(update,patch)=>{progress={...update,providerId:p.id,timeoutMs:pref.timeoutSeconds*1000};for(const[id,r]of Object.entries(patch)){detections[p.id][id]=r;comparisons[p.id][id]=r.comparison;if(r.full.protocol===r.capabilities.apiType)results[p.id][id]=r.full;else delete results[p.id][id];pending[id]=r;}if(update.finishedAt||Date.now()-last>=100)push();else timer??=setTimeout(push,100-(Date.now()-last));});}finally{clearTimeout(timer);sub.dispose();}
-    });
+    const p=find(m.id),models=p.models.filter(x=>Array.isArray(m.ids)&&m.ids.includes(x.id));if(!models.length)throw Error('未选择模型');await detectModels(p,models,validatePreferences(m.preferences??preferences()));
    }else if(m.type==='apply'||m.type==='remove'){
-    const p=find(m.id),ids=p.models.filter(x=>Array.isArray(m.ids)&&m.ids.includes(x.id)).map(x=>x.id);if(!ids.length)throw Error('筛选范围为空');
+    const p=find(m.id);if(!Array.isArray(m.ids)||!m.ids.every(validId))throw Error('模型选择格式无效');const ids=p.models.filter(x=>m.ids.includes(x.id)).map(x=>x.id);if(!ids.length&&(m.type==='remove'||m.single||!p.catalogDelta))throw Error('筛选范围为空');
     if(m.type==='remove'){const removed=p.selected.filter(id=>ids.includes(id));if(!removed.length)return;if(!(await requested(`从Copilot移除筛选范围${removed.length}个模型：${removed.join('、')}？`)))return;await saveLocal({...p,selected:p.selected.filter(id=>!ids.includes(id))});}
-    else{const prepared=prepareApplication(p,ids,detections[p.id]);const {overrides,applied,skipped,preview}=prepared;
-     if(!applied.length)throw Error('没有可应用的模型。\n'+skipped.join('\n'));
+    else{
+     const needsProfile=!!(vscode.env?.remoteName||p.profileBindings||p.catalogDelta&&(await vscode.commands.getCommands?.(true))?.includes('workbench.action.openLanguageModelsJson'));const snapshot=needsProfile?await currentProfile():undefined;
+     const scoped=snapshot?profileScoped(p,snapshot):p;
+     const removed=m.single||scoped.error?[]:missingIds(scoped),required=new Set(p.catalogDelta?ids.filter(id=>!scoped.selected.includes(id)):[]);
+     const pending=p.models.filter(model=>{if(!required.has(model.id))return false;const r=detections[p.id]?.[model.id];return !r?.complete||r.baseUrl!==p.baseUrl||JSON.stringify(r.capabilities)!==JSON.stringify(effectiveCapabilities(model,p.template,p.overrides[model.id]));});
+     if(pending.length&&!await detectModels(p,pending,validatePreferences(m.preferences??preferences()))){feedback={message:'已取消检测和应用，未修改 Copilot 配置',error:false};return;}
+     const prepared=prepareApplication(p,ids,detections[p.id],required);const {overrides,applied,skipped,preview}=prepared;
+     if(!applied.length&&!removed.length)throw Error('没有可应用的模型。\n'+skipped.join('\n'));
      if(!(await requested(`若当前模型配置为空，将先备份并恢复本地受管组（不恢复手写条目）。
-将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
-     const needsProfile=!!(vscode.env?.remoteName||p.profileBindings);const snapshot=needsProfile?await currentProfile(true):undefined;
-     const scoped=snapshot?profileScoped(p,snapshot):p;if(snapshot)verifiedFile=snapshot.file;
-     const restored=await recoverForApply(scoped,()=>snapshot?store.providers.map(other=>profileScoped(other,snapshot)):store.providers,snapshot?.file);
-     const next={...scoped,overrides,selected:[...new Set([...scoped.selected,...applied])]};
-     try{if(!snapshot)await saveLocal(next);else{const updated=rememberProfile(await sync(next,snapshot.file),snapshot);await replace({...updated,profileBindings:{...updated.profileBindings,[snapshot.key]:profileEntry(updated)}});}}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
-     feedback={message:`${restored?'已从本地记录重建配置；':''}已应用${applied.length}个模型；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
+将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${removed.length?'将从当前 Copilot 配置移除以下不在最新网关目录中的模型：'+removed.join('、')+'\n':''}${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
+     if(snapshot){if((await currentProfile(true)).key!==snapshot.key)throw Error('当前 Profile 已改变，未应用');verifiedFile=snapshot.file;}
+     const restored=await recoverForApply(scoped,()=>(snapshot?store.providers.map(other=>profileScoped(other,snapshot)):store.providers).map(withArchived),snapshot?.file);
+     const next={...scoped,overrides,selected:[...new Set([...scoped.selected.filter(id=>!removed.includes(id)),...applied])]};
+     try{if(!snapshot&&!removed.length)await saveLocal(next);else if(!snapshot)await replace(await sync(next));else{const updated=rememberProfile(await sync(next,snapshot.file),snapshot);await replace({...updated,profileBindings:{...updated.profileBindings,[snapshot.key]:profileEntry(updated)}});}}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
+     feedback={message:`${restored?'已从本地记录重建配置；':''}已应用${applied.length}个模型；移除${removed.length}个；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
     }
    }else if(m.type==='probePreferences'){
     await context.globalState.update('probePreferences',validatePreferences({concurrency:m.concurrency,timeoutSeconds:m.timeoutSeconds,...(m.perModelConcurrency!==undefined?{perModelConcurrency:m.perModelConcurrency}:{}),...(m.forceAllProtocols!==undefined?{forceAllProtocols:m.forceAllProtocols}:{})}));

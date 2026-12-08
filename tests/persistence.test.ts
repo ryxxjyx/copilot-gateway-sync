@@ -173,3 +173,27 @@ test('model file discovery refuses SSH-authority documents without creating any 
  const vs=require('vscode'),dir=mkdtempSync(join(tmpdir(),'gateway-remote-uri-')),file=join(dir,'chatLanguageModels.json'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor];
  try{vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson'];vs.commands.executeCommand=async()=>{};for(const scheme of ['vscode-remote','file']){vs.window.activeTextEditor={document:{uri:{scheme,authority:'ssh-remote+test',fsPath:file},isDirty:false,getText:()=>''}};await expect(require('../src/vscode/bridge').activeModelFile(true)).rejects.toThrow('未访问远程路径');expect(require('fs').existsSync(file)).toBe(false);}}finally{[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor]=saved;rmSync(dir,{recursive:true,force:true});}
 });
+
+
+test('refresh replaces catalog; apply probes new models and only removes retired entries after confirmation',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'gateway-catalog-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),p=s.data.get('store.v2').providers[0];
+ const model=(id:string)=>({id,name:id,source:'user-template'});
+ p.binding.file=file;p.models=['a','b'].map(model);p.selected=['a','b'];p.owned=['a','b'];p.template={...DEFAULT_TEMPLATE,apiType:'chat-completions',toolCalling:false,vision:false,thinking:false};p.templateConfirmed=true;
+ const read=()=>JSON.parse(readFileSync(file,'utf8'))[0].models.map((v:any)=>v.id).sort();
+ writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:p.binding.reference,models:['a','b','manual'].map(id=>({id}))}]));
+ let payload:any={data:[{id:'b'},{id:'c'},{id:'failed'}]};const probes:string[]=[];
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){if(req.method==='GET')return Response.json(payload);const b:any=await req.json();probes.push(b.model);return b.model==='failed'?new Response('',{status:404}):Response.json({choices:[{message:{content:'OK'}}]});}});
+ p.baseUrl=`http://127.0.0.1:${server.port}/v1`;let h=s.open();
+ try{
+  expect((await h.api.dispatch({type:'refresh',id:'p'})).ok).toBe(true);expect(h.api.state().providers[0].models.map(m=>m.id)).toEqual(['b','c','failed']);expect(read()).toEqual(['a','b','manual']);
+  h.close();h=s.open();
+  h.api.setConfirmForTest(async()=>false);expect((await h.api.dispatch({type:'apply',id:'p',ids:['b']})).ok).toBe(true);expect(read()).toEqual(['a','b','manual']);
+  expect((await h.api.dispatch({type:'apply',id:'p',ids:['c']})).ok).toBe(true);expect(probes).toEqual([]);expect(read()).toEqual(['a','b','manual']);
+  const previews:string[]=[];h.api.setConfirmForTest(async text=>{previews.push(text);return true;});
+  expect((await h.api.dispatch({type:'apply',id:'p',ids:['b','c','failed']})).ok).toBe(true);
+  expect(new Set(probes)).toEqual(new Set(['c','failed']));expect(previews.at(-1)).toContain('移除以下不在最新网关目录中的模型：a');expect(previews.at(-1)).toContain('failed');expect(read()).toEqual(['b','c','manual']);
+  payload={data:[],has_more:true};expect((await h.api.dispatch({type:'refresh',id:'p'})).ok).toBe(false);expect(h.api.state().providers[0].models).toHaveLength(3);expect(read()).toEqual(['b','c','manual']);
+  payload={data:[]};expect((await h.api.dispatch({type:'refresh',id:'p'})).ok).toBe(true);expect(h.api.state().providers[0].models).toEqual([]);expect(read()).toEqual(['b','c','manual']);
+  expect((await h.api.dispatch({type:'apply',id:'p',ids:[]})).ok).toBe(true);expect(read()).toEqual(['manual']);
+ }finally{h.close();server.stop(true);rmSync(dir,{recursive:true,force:true});}
+});

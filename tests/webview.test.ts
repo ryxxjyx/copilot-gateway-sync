@@ -54,10 +54,23 @@ test('preferences and cancel are wired; operation waits without fake percentage;
 });
 test('candidate quick fill exposes xhigh/max without implying verified support',()=>{const h=harness();try{const button=[...h.$('template').querySelectorAll('button')].find((b:any)=>b.textContent.includes('填入候选')) as any;expect(button.textContent).toContain('不代表支持');button.click();const select=h.$('template').querySelector('[data-field="defaultReasoningEffort"]');expect([...select.options].map((o:any)=>o.value)).toContain('xhigh');expect([...select.options].map((o:any)=>o.value)).toContain('max');expect(select.value).toBe('');}finally{h.window.close();}});
 
-test('new provider form matches core defaults without auto-confirming or claiming verification',()=>{const h=harness();try{
- h.emit({...h.state,providers:[],activeId:undefined});expect(h.$('confirmed').checked).toBe(false);
+test('new provider form matches core defaults without claiming verification',()=>{const h=harness();try{
+ expect(h.$('probeTimeout').value).toBe('30');
+ h.emit({...h.state,providers:[],activeId:undefined,preferences:{}});expect(h.$('confirmed').checked).toBe(true);expect(h.$('auto').checked).toBe(true);expect(h.$('probeTimeout').value).toBe('10');
  expect(h.$('template').querySelector('[data-field="maxInputTokens"]').value).toBe('');expect(h.$('template').querySelector('[data-field="defaultReasoningEffort"]').value).toBe('');
- h.$('save').click();expect(h.sent.at(-1).template).toEqual(DEFAULT_TEMPLATE);expect(h.sent.at(-1).templateConfirmed).toBe(false);
+ h.$('save').click();expect(h.sent.at(-1).template).toEqual(DEFAULT_TEMPLATE);expect(h.sent.at(-1).templateConfirmed).toBe(true);
+ h.$('auto').click();h.$('confirmed').click();h.$('save').click();expect(h.sent.at(-1)).toMatchObject({automatic:false,templateConfirmed:false});
  expect(h.$('template').textContent).toContain('不代表支持');
- h.emit(h.state);h.$('save').click();expect(h.sent.at(-1).template).toMatchObject({apiType:'chat-completions',contextWindow:32768,maxOutputTokens:4096,toolCalling:false,vision:false,thinking:false});expect(h.sent.at(-1).template.supportsReasoningEffort).toEqual([]);
+ h.emit({...h.state,providers:[{...h.state.providers[0],automatic:false,templateConfirmed:false}]});expect(h.$('auto').checked).toBe(false);expect(h.$('confirmed').checked).toBe(false);h.$('save').click();expect(h.sent.at(-1).template).toMatchObject({apiType:'chat-completions',contextWindow:32768,maxOutputTokens:4096,toolCalling:false,vision:false,thinking:false});expect(h.sent.at(-1).template.supportsReasoningEffort).toEqual([]);
+}finally{h.window.close();}});
+
+
+test('catalog status marks listed and retired models without applying retired IDs',()=>{const h=harness();try{
+ const p={...h.state.providers[0],selected:['old','older'],archivedModels:[{id:'old',name:'Retired model'}],catalogDelta:{added:['m'],removed:['old','gone']}};
+ h.emit({...h.state,providers:[p]});
+ expect([...h.$('models').querySelectorAll('.catalog-status')].map((e:any)=>e.textContent)).toEqual(['+','-','-','-']);
+ expect(h.$('models').textContent).toContain('Retired model');expect(h.$('models').textContent).toContain('待确认移除');
+ h.$('addVisible').click();expect(h.sent.at(-1)).toMatchObject({type:'apply',ids:['m']});
+ h.$('search').value='Retired model';h.$('search').dispatchEvent(new h.window.Event('input'));expect([...h.$('models').querySelectorAll('.catalog-status')].map((e:any)=>e.textContent)).toEqual(['-']);
+ h.emit({...h.state,providers:[{...p,error:'请求失败'}]});h.$('search').value='';h.$('search').dispatchEvent(new h.window.Event('input'));expect(h.$('models').querySelector('.catalog-status').title).toContain('上次成功');
 }finally{h.window.close();}});
