@@ -12,3 +12,6 @@ export interface Provider {
 export interface Store {providers:Provider[];activeId?:string;}
 
 export interface Rotation {slot:string; group:string; file?:string; phase:"prepare"|"bound"|"cleanup"; candidate:Provider;}
+
+export interface ApprovedGroup {providerId:string;profileKey:string;source:string;selected:string[];overrides:Provider['overrides'];}
+export interface PendingGroup {approved?:ApprovedGroup;file:string;group:string;baseline:string;reference?:string;planned?:{digest:string;owned:string[]};}

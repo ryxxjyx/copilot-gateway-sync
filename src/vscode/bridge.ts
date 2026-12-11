@@ -3,11 +3,12 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {modify,applyEdits,parseTree,createScanner,SyntaxKind} from 'jsonc-parser';
-import {Provider} from './storage';
+import {createHash,randomUUID} from 'node:crypto';
+import {Provider,PendingGroup} from './storage';
 import {backup,atomicWrite,withFileLock} from '../core/files';
 import {decode,reconcile} from '../core/sync';
 const secretRef=(value:any)=>typeof value==='string'&&/^\$\{input:chat\.lm\.secret\.[^}]+\}$/.test(value);
-export async function activeModelFile(createIfMissing=false):Promise<string>{
+export async function activeModelFile(createIfMissing=false,expectedFile?:string):Promise<string>{
  const commands=await vscode.commands.getCommands(true);
  if(!commands.includes('workbench.action.openLanguageModelsJson'))throw Error('当前VS Code缺少模型配置命令，请使用受支持的桌面版本');
  await vscode.commands.executeCommand('workbench.action.openLanguageModelsJson');
@@ -21,6 +22,7 @@ export async function activeModelFile(createIfMissing=false):Promise<string>{
  if(doc.isDirty)throw Error('模型配置有未保存编辑，请先保存或撤销');
  const file=doc.uri.fsPath;
  if(doc.uri.authority||!path.isAbsolute(file))throw Error('当前模型配置不是可验证的本机 Profile 文件；未访问远程路径');
+ if(expectedFile!==undefined&&file!==expectedFile)throw Error('当前 Profile 已改变，未写入');
  if(createIfMissing&&!fs.existsSync(file)){
   if(!emptyModelFile(doc.getText()))throw Error('模型文档尚未落盘且不为空，请先保存');
   fs.writeFileSync(file,'[]\n',{flag:'wx'});
@@ -45,51 +47,85 @@ function newReference(text:string,original:string,group:string){
  if(!g||rows.filter(x=>x?.name===group&&x?.vendor==='customendpoint').length!==1||!secretRef(g.apiKey)||rows.filter(x=>x?.apiKey===g.apiKey).length!==1||decode(original).some(x=>x?.apiKey===g.apiKey))return;
  return {i,reference:g.apiKey as string};
 }
-function onlyGroupAdded(original:string,text:string,i:number){
+const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
+const fingerprint=(ts:string[])=>digest(JSON.stringify(ts));
+function onlyGroupAdded(baseline:string,text:string,i:number){
  const node=parseTree(text)?.children?.[i];if(!node)return false;
  const before=tokens(text.slice(0,node.offset)),after=tokens(text.slice(node.offset+node.length));
- const expected=tokens(original),same=(ts:string[])=>JSON.stringify(ts)===JSON.stringify(expected);
+ const same=(ts:string[])=>fingerprint(ts)===baseline;
  if(same([...before,...after]))return true;
  return (after[0]===','&&same([...before,...after.slice(1)]))||(before.at(-1)===','&&same([...before.slice(0,-1),...after]));
 }
-async function awaitCreatedGroup(file:string,original:string,group:string){
+function verifiedEmptyGroup(text:string,group:string,baseline?:string){
+ const found=newReference(text,'[]',group);if(!found||(baseline!==undefined&&!onlyGroupAdded(baseline,text,found.i)))return;
+ const row=decode(text)[found.i],node=parseTree(text)?.children?.[found.i];
+ if(node?.children?.length===4&&Object.keys(row).length===4&&Array.isArray(row.models)&&!row.models.length&&!tokens(text.slice(node.offset,node.offset+node.length)).some(t=>t.startsWith('//')||t.startsWith('/*')))return found.reference;
+}
+export interface GroupJournal {resumeOnly?:boolean;pending?:PendingGroup; save:(value:PendingGroup)=>Promise<void>; confirmLegacy:()=>Promise<boolean>;}
+async function awaitCreatedGroup(file:string,original:string,group:string,record?:(ref:string)=>Promise<void>){
+ const baseline=fingerprint(tokens(original));
  for(let attempt=0;attempt<21;attempt++){
   const disk=fs.readFileSync(file,'utf8');const docs=vscode.workspace.textDocuments.filter(d=>['file','vscode-userdata'].includes(d.uri.scheme)&&d.uri.fsPath===file&&d.isDirty);
   if(docs.length){
    if(docs.length!==1||disk!==original)throw Error('模型配置存在编辑与磁盘冲突；请比较版本，未自动覆盖');
-   const doc=docs[0],text=doc.getText(),found=newReference(text,original,group);
-   if(!found||!onlyGroupAdded(original,text,found.i))throw Error('模型配置有其他未保存更改；未自动保存，请比较版本');
-   const row=decode(text)[found.i],node=parseTree(text)?.children?.[found.i];if(!node||node.children?.length!==4||Object.keys(row).length!==4||!Array.isArray(row.models)||row.models.length||tokens(text.slice(node.offset,node.offset+node.length)).some(t=>t.startsWith('//')||t.startsWith('/*')))throw Error('待保存的新组包含非预期内容，已停止');
-   if(!await doc.save())throw Error('VS Code 未能保存当前模型配置，请比较版本后重试');
-   checkDirty(file);const saved=fs.readFileSync(file,'utf8'),verified=newReference(saved,original,group);
-   if(verified?.reference!==found.reference||!onlyGroupAdded(original,saved,verified.i))throw Error('模型组保存后与预期不符，未写入模型列表');return found.reference;
+   const doc=docs[0],text=doc.getText(),found=verifiedEmptyGroup(text,group,baseline);
+   if(!found||decode(original).some(g=>g?.apiKey===found))throw Error('模型配置有其他未保存更改或新组包含非预期内容；请比较版本');
+   await record?.(found);
+   if(doc.getText()!==text||fs.readFileSync(file,'utf8')!==original)throw Error('模型配置已变化，请比较版本');
+   if(!await doc.save())throw Error('VS Code 未能保存当前模型配置；请比较并保存，插件将在安全时自动续接');
+   checkDirty(file);if(verifiedEmptyGroup(fs.readFileSync(file,'utf8'),group,baseline)!==found)throw Error('模型组保存后与预期不符，未写入模型列表');return found;
   }
-  if(disk!==original){const found=newReference(disk,original,group);if(found&&onlyGroupAdded(original,disk,found.i))return found.reference;throw Error('当前模型文件已变化，无法单独确认本次新增组；未覆盖');}
+  if(disk!==original){const found=verifiedEmptyGroup(disk,group,baseline);if(found&&!decode(original).some(g=>g?.apiKey===found)){await record?.(found);return found;}throw Error('当前模型文件已变化，无法单独确认本次新增组；未覆盖');}
   if(attempt<20)await new Promise(resolve=>setTimeout(resolve,100));
  }
  throw Error('未在当前profile找到安全密钥引用，已停止；请检查模型配置');
 }
-export async function applyProvider(provider:Provider,key:string,wanted:any[],stage?:{group:string;file:string},targetFile?:string):Promise<Provider>{
+export async function applyProvider(provider:Provider,key:string,wanted:any[],stage?:{group:string;file:string},targetFile?:string,journal?:GroupJournal):Promise<Provider>{
  const file=provider.binding?.file??stage?.file??targetFile??await activeModelFile();
  if(targetFile&&(file!==targetFile||await activeModelFile()!==file))throw Error('应用前当前 Profile 已改变，未写入');checkDirty(file);
  return withFileLock(file,async()=>{
-  let binding=provider.binding;
+  let binding=provider.binding,pending=journal?.pending,owned=provider.owned;
+  if(!binding&&pending){
+   if(pending.file!==file)throw Error('待完成模型组不属于当前 Profile');
+   const raw=fs.readFileSync(file,'utf8');
+   if(decode(raw).some(g=>g?.name===pending!.group&&g.vendor==='customendpoint')){
+    const reference=newReference(raw,'[]',pending.group)?.reference;
+    const completed=pending.planned&&pending.planned.digest===digest(raw);
+    if(!reference||(pending.reference&&reference!==pending.reference)||(!completed&&verifiedEmptyGroup(raw,pending.group,pending.reference?undefined:pending.baseline)!==reference))throw Error('待完成模型组或文件已变化，未接管；请比较配置与备份');
+    if(completed)owned=pending.planned!.owned;
+    pending={...pending,reference};await journal!.save(pending);
+    checkDirty(file);if(fs.readFileSync(file,'utf8')!==raw)throw Error('待完成模型组文件已变化，请重新应用');
+    binding={file,group:pending.group,reference};
+   }else if(pending.reference)throw Error('待完成的安全组已消失；请先检查配置和备份');
+  }
   if(!binding){
+   if(journal?.resumeOnly)throw Error('等待安全模型组保存到磁盘');
    const copilot=vscode.extensions.getExtension('GitHub.copilot-chat');
    if(copilot&&!copilot.isActive)await copilot.activate();
    if(!(await vscode.commands.getCommands(true)).includes('lm.addLanguageModelsProviderGroup'))throw Error('当前VS Code / Copilot不提供安全模型组配置命令；可继续管理列表和检测，请升级VS Code或启用兼容Copilot后再应用。未写入明文Key。');
    if(stage&&await activeModelFile()!==file)throw Error('当前 profile 与待切换绑定不一致，已停止');
-   const group=stage?.group??`Gateway Sync · ${provider.name} · ${provider.id.slice(0,8)}`;
+   const legacy=stage?.group??`Gateway Sync · ${provider.name} · ${provider.id.slice(0,8)}`;
    const original=fs.readFileSync(file,'utf8');
-   if(decode(original).some(g=>g.name===group&&g.vendor==='customendpoint'))throw Error('模型组已存在但未绑定，请新建供应商，不会接管未知配置');
-   checkDirty(file);
+   if(decode(original).some(g=>g?.name===legacy&&g.vendor==='customendpoint')){
+    if(!journal)throw Error('模型组已存在但未绑定，不会接管未知配置');
+    if(!await journal.confirmLegacy())throw Error('已取消创建新组，未改动已有组');
+   }
+   if(targetFile&&await activeModelFile()!==file)throw Error('当前 Profile 已改变，未应用');
+   const group=journal?`${legacy} · ${randomUUID()}`:legacy;
+   checkDirty(file);if(fs.readFileSync(file,'utf8')!==original)throw Error('模型配置已变化，请重新应用');
    backup(file);
+   if(journal){pending={file,group,baseline:fingerprint(tokens(original))};await journal.save(pending);}
+   checkDirty(file);if(fs.readFileSync(file,'utf8')!==original)throw Error('模型配置已变化，请重新应用');
    try{await vscode.commands.executeCommand('lm.addLanguageModelsProviderGroup',{name:group,vendor:'customendpoint',apiKey:key,models:[]});}
-   catch{throw Error('Copilot未注册customendpoint或原生命令不可用；请先启用Copilot模型服务并重新加载窗口');}
-   binding={file,group,reference:await awaitCreatedGroup(file,original,group)};
+   catch{throw Error('原生安全建组未完成，请检查模型配置后重新应用');}
+   const reference=await awaitCreatedGroup(file,original,group,journal?async ref=>{pending={...pending!,reference:ref};await journal.save(pending);}:undefined);
+   binding={file,group,reference};
   }
-  const raw=fs.readFileSync(file,'utf8');const current=decode(raw).find(g=>g?.name===binding!.group&&g?.vendor==='customendpoint');if(Array.isArray(current?.models)&&new Set(current.models.map((m:any)=>m?.id)).size!==current.models.length)throw Error('模型 ID 重复，无法确认归属；未写入');const result=reconcile(raw,binding.group,binding.reference,provider.owned,wanted);
-  checkDirty(file);await atomicWrite(file,raw,result.text);
+  const raw=fs.readFileSync(file,'utf8');const current=decode(raw).find(g=>g?.name===binding!.group&&g?.vendor==='customendpoint');if(Array.isArray(current?.models)&&new Set(current.models.map((m:any)=>m?.id)).size!==current.models.length)throw Error('模型 ID 重复，无法确认归属；未写入');const result=reconcile(raw,binding.group,binding.reference,owned,wanted);
+  if(pending&&journal)await journal.save({...pending,planned:{digest:digest(result.text),owned:result.ownedIds}});
+  if(targetFile&&await activeModelFile()!==file)throw Error('当前 Profile 已改变，未写入模型列表');
+  await atomicWrite(file,raw,result.text,()=>checkDirty(file));
+  if(fs.readFileSync(file,'utf8')!==result.text)throw Error('模型列表未通过保存回读，请重新应用');
   return {...provider,binding,owned:result.ownedIds};
  });
 }
@@ -99,6 +135,8 @@ export async function recoverForApply(p:Provider,providers:()=>Provider[],target
  if(!p.binding&&!(await vscode.commands.getCommands(true)).includes('workbench.action.openLanguageModelsJson'))return false;
  const file=targetFile??p.binding?.file??await activeModelFile(true);if(targetFile&&p.binding&&p.binding.file!==file)throw Error('恢复目标与当前 Profile 不一致');checkDirty(file);
  const raw=fs.readFileSync(file,'utf8');if(!emptyModelFile(raw)){decode(raw);return false;}
+ // An already initialized empty array needs no disk rewrite when there are no bindings to restore.
+ if(!p.binding&&/^[ \t\r\n]*\[/.test(raw)&&!providers().some(other=>other.binding||other.selected.length||other.owned.length))return false;
  if(await activeModelFile()!==file)throw Error('当前 profile 与待恢复绑定不一致');
  return recoverFile(file,providers,()=>checkDirty(file),async()=>true,activeModelFile);
 }

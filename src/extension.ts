@@ -2,11 +2,15 @@ import './core/runtime';
 import {migrate} from './vscode/migrate';
 import {legacyId} from './core/migration';
 import * as vscode from 'vscode';
-import {randomUUID} from 'node:crypto';
+import {dirname,basename} from 'node:path';
+import {existsSync,readFileSync} from 'node:fs';
+import {decode} from './core/sync';
+import {emptyModelFile} from './core/recovery';
+import {createHash,randomUUID} from 'node:crypto';
 import {fetchGatewayModels,errorText} from './core/gateway';
 import {normalizeBaseUrl,validateCapabilities,DEFAULT_TEMPLATE,copilotModel,effectiveCapabilities,validId,gatewayLimits,withGatewayLimits} from './core/models';
-import {Provider,Store} from './vscode/storage';
-import {applyProvider,removeProviderModels,rebuild,recoverForApply,activeModelFile} from './vscode/bridge';
+import {Provider,Store,PendingGroup,ApprovedGroup} from './vscode/storage';
+import {GroupJournal,applyProvider,removeProviderModels,rebuild,recoverForApply,activeModelFile} from './vscode/bridge';
 import {snapshotFromUri,scopedProviders,profileEntry,applyProfileEntry,rememberProfile,sameProfile,ProfileSnapshot} from './core/profile';
 import {probeCount,FullResult} from './core/probe';
 import {runProbeBatch,BatchProgress} from './core/probe-runner';
@@ -39,15 +43,22 @@ export function activate(context:vscode.ExtensionContext){
   const profiles={...p.profileBindings};if(p.binding)profiles[snapshotFromUri({scheme:'file',fsPath:p.binding.file}).key]=profileEntry(p);
   return applyProfileEntry({...p,profileBindings:profiles},profiles[snapshot.key]);
  };
- const ensureBindingActive=(p:Provider)=>{if(p.binding&&(vscode.env?.remoteName||p.profileBindings)&&verifiedFile!==p.binding.file)throw Error('请先在当前 Profile 点击应用以确认目标文件');};
- const sync=async(p:Provider,targetFile?:string)=>{
-  if(!targetFile)ensureBindingActive(p);
+ const sync=async(p:Provider,targetFile?:string,journal?:GroupJournal)=>{
+  if(p.binding&&(targetFile?targetFile!==p.binding.file:((vscode.env?.remoteName||p.profileBindings)&&verifiedFile!==p.binding.file)))throw Error('当前 Profile 尚未确认目标文件，请在当前窗口点击“应用”重试');
   if(!p.selected.length&&!p.binding)return {...p,syncError:undefined};
   const chosen=p.selected.map(id=>{const m=[...p.models,...(p.archivedModels??[])].find(m=>m.id===id);if(!m)throw Error('所选模型缺少缓存，请刷新列表');return copilotModel(p.baseUrl,m,p.template,p.overrides[id]);});
   stage('正在写入 Copilot 模型配置');
-  return {...await applyProvider(p,await keyFor(p),chosen,undefined,targetFile),syncError:undefined};
+  return {...await applyProvider(p,await keyFor(p),chosen,undefined,targetFile,journal),syncError:undefined};
  };
  const replace=async(p:Provider)=>{const next={...store,providers:store.providers.map(e=>e.id===p.id?p:e)};await context.globalState.update('store.v2',next);store=next;};
+ const journalKeyFor=(p:Provider,profileKey:string)=>'pendingGroup.'+JSON.stringify([p.id,profileKey,p.baseUrl,p.keySlot??'']);
+ const approvalSource=(p:Provider)=>createHash('sha256').update(JSON.stringify([p.baseUrl,p.keySlot,p.template,p.overrides,p.models,p.archivedModels,p.binding,p.selected,p.owned,p.profileBindings,p.rotation,p.importDraft])).digest('hex');
+ const finishProfile=async(updated:Provider,snapshot:ProfileSnapshot,key:string)=>{
+  const bound=rememberProfile(updated,snapshot);
+  await replace({...bound,profileBindings:{...bound.profileBindings,[snapshot.key]:profileEntry(bound)}});
+  if(context.globalState.get(key))await context.globalState.update(key,undefined);
+  verifiedFile=snapshot.file;
+ };
  const invalidate=(id:string)=>{delete results[id];delete comparisons[id];delete detections[id];if(progress?.providerId===id)progress=undefined;};
  const cleanup=async(p:Provider)=>{const old=p.rotation!.candidate;await removeProviderModels(old);await context.secrets.delete(old.keySlot??'key.'+old.id);await replace({...p,rotation:undefined,syncError:undefined});};
  const finishRotation=async(old:Provider)=>{
@@ -78,7 +89,7 @@ export function activate(context:vscode.ExtensionContext){
   const pending=[...relevant].filter(id=>!live.has(id));
   if(interactive)feedback={message:`同步完成：${remote.length?`可用模型 ${remote.length} 个`:'网关目录为空'}。${catalogDelta.added.length?' 新增：'+catalogDelta.added.join('、')+'。':''}${catalogDelta.removed.length?' 已不在目录：'+catalogDelta.removed.join('、')+'。':''}${pending.length?' 已应用清单有待移除项，点击“应用”查看并确认。':''}`,error:false};
   // A background refresh is never authorization to remove a model.
-  if(!missingIds(p).length&&!(p.binding&&(vscode.env?.remoteName||p.profileBindings)&&verifiedFile!==p.binding.file))try{await replace(await sync(p));}catch(e){await replace({...p,syncError:errorText(e)});throw e;}
+  if(!missingIds(p).length&&(!p.binding||verifiedFile===p.binding.file))try{await replace(await sync(p));}catch(e){await replace({...p,syncError:errorText(e)});throw e;}
  };
  const detectModels=async(p:Provider,models:Provider['models'],pref:ProbePreferences)=>{
     await context.globalState.update('probePreferences',pref);
@@ -180,19 +191,37 @@ export function activate(context:vscode.ExtensionContext){
     const p=find(m.id);if(!Array.isArray(m.ids)||!m.ids.every(validId))throw Error('模型选择格式无效');const ids=p.models.filter(x=>m.ids.includes(x.id)).map(x=>x.id);if(!ids.length&&(m.type==='remove'||m.single||!p.catalogDelta))throw Error('筛选范围为空');
     if(m.type==='remove'){const removed=p.selected.filter(id=>ids.includes(id));if(!removed.length)return;if(!(await requested(`从Copilot移除筛选范围${removed.length}个模型：${removed.join('、')}？`)))return;await saveLocal({...p,selected:p.selected.filter(id=>!ids.includes(id))});}
     else{
-     const needsProfile=!!(vscode.env?.remoteName||p.profileBindings||p.catalogDelta&&(await vscode.commands.getCommands?.(true))?.includes('workbench.action.openLanguageModelsJson'));const snapshot=needsProfile?await currentProfile():undefined;
+     const commands=await vscode.commands.getCommands?.(true);
+     const snapshot=commands?.includes('workbench.action.openLanguageModelsJson')?await currentProfile():undefined;
+     if(!snapshot&&(commands||vscode.env?.remoteName||p.profileBindings))throw Error('当前 VS Code 缺少模型配置命令，未应用');
      const scoped=snapshot?profileScoped(p,snapshot):p;
-     const removed=m.single||scoped.error?[]:missingIds(scoped),required=new Set(p.catalogDelta?ids.filter(id=>!scoped.selected.includes(id)):[]);
-     const pending=p.models.filter(model=>{if(!required.has(model.id))return false;const r=detections[p.id]?.[model.id];return !r?.complete||r.baseUrl!==p.baseUrl||JSON.stringify(r.capabilities)!==JSON.stringify(effectiveCapabilities(model,p.template,p.overrides[model.id]));});
+     const file=snapshot?.file??scoped.binding?.file;
+     const needsRecovery=()=>!!file&&(!existsSync(file)||emptyModelFile(readFileSync(file,'utf8')));
+     const rebuilding=needsRecovery();
+     const removed=m.single||scoped.error?[]:missingIds(scoped);
+     const targets=[...new Set([...ids,...(rebuilding?scoped.selected.filter(id=>p.models.some(model=>model.id===id)):[])])];
+     const required=new Set(targets.filter(id=>rebuilding||!scoped.selected.includes(id)));
+     const pending=p.models.filter(model=>{if(!required.has(model.id))return false;const r=detections[p.id]?.[model.id];const matches=r?.baseUrl===p.baseUrl&&JSON.stringify(r.capabilities)===JSON.stringify(effectiveCapabilities(model,p.template,p.overrides[model.id]));return !matches||(!r?.complete&&!(progress?.providerId===p.id&&progress.reason?.includes('限流')));});
      if(pending.length&&!await detectModels(p,pending,validatePreferences(m.preferences??preferences()))){feedback={message:'已取消检测和应用，未修改 Copilot 配置',error:false};return;}
-     const prepared=prepareApplication(p,ids,detections[p.id],required);const {overrides,applied,skipped,preview}=prepared;
+     if(snapshot&&(await currentProfile()).key!==snapshot.key)throw Error('检测期间当前 Profile 已改变，请在目标窗口重新应用');
+     const current=find(p.id);if(current!==p)throw Error('检测期间供应商配置已改变，请重新应用');
+     const {overrides,applied,skipped,preview}=prepareApplication(scoped,targets,detections[p.id],required);
      if(!applied.length&&!removed.length)throw Error('没有可应用的模型。\n'+skipped.join('\n'));
-     if(!(await requested(`若当前模型配置为空，将先备份并恢复本地受管组（不恢复手写条目）。
-将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${removed.length?'将从当前 Copilot 配置移除以下不在最新网关目录中的模型：'+removed.join('、')+'\n':''}${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
-     if(snapshot){if((await currentProfile(true)).key!==snapshot.key)throw Error('当前 Profile 已改变，未应用');verifiedFile=snapshot.file;}
-     const restored=await recoverForApply(scoped,()=>(snapshot?store.providers.map(other=>profileScoped(other,snapshot)):store.providers).map(withArchived),snapshot?.file);
-     const next={...scoped,overrides,selected:[...new Set([...scoped.selected.filter(id=>!removed.includes(id)),...applied])]};
-     try{if(!snapshot&&!removed.length)await saveLocal(next);else if(!snapshot)await replace(await sync(next));else{const updated=rememberProfile(await sync(next,snapshot.file),snapshot);await replace({...updated,profileBindings:{...updated.profileBindings,[snapshot.key]:profileEntry(updated)}});}}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}for(const id of applied){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}
+     if(!(await requested(`若当前模型配置为空，将先备份并恢复本地受管组（不恢复手写条目）。\n将应用并添加${applied.length}个模型，跳过${skipped.length}个；保留用户上限，只启用正向验证能力。\n${preview.join('\n')}\n${removed.length?'将从当前 Copilot 配置移除以下不在最新网关目录中的模型：'+removed.join('、')+'\n':''}${skipped.length?'跳过原因：\n'+skipped.join('\n'):''}\n继续？`))){feedback={message:'已取消应用，未修改配置',error:false};return;}
+     if(snapshot&&(await currentProfile()).key!==snapshot.key)throw Error('当前 Profile 已改变，请重新应用');
+     if(needsRecovery()!==rebuilding)throw Error('模型配置已变化，请重新应用');
+     const targetFile=snapshot?.file;
+     if(targetFile)await activeModelFile(true,targetFile);
+     const selected=[...new Set([...scoped.selected.filter(id=>!removed.includes(id)&&(!rebuilding||!required.has(id)||applied.includes(id))),...applied])];
+     const restoreScoped=rebuilding?{...scoped,selected:scoped.selected.filter(id=>selected.includes(id)),owned:scoped.owned.filter(id=>selected.includes(id))}:scoped;
+     const restored=await recoverForApply(scoped,()=>store.providers.map(other=>withArchived(other.id===p.id?restoreScoped:snapshot?profileScoped(other,snapshot):other)),targetFile);
+     const next={...scoped,overrides,selected};
+     try{if(!snapshot&&!removed.length)await saveLocal(next);else if(!snapshot)await replace(await sync(next));else{const journalKey=journalKeyFor(p,snapshot.key);
+       const pending=context.globalState.get<PendingGroup>(journalKey);
+       const approved:ApprovedGroup={providerId:p.id,profileKey:snapshot.key,source:approvalSource(p),selected,overrides};
+       const journal=next.binding?undefined:{pending,save:async(value:PendingGroup)=>{await context.globalState.update(journalKey,{...value,approved});watchPending(value.file);queueResume(value.file);},confirmLegacy:()=>requested('发现未绑定的同名模型组，可能是旧版未写完的组。保留原组，并为当前供应商新建独立的安全组，继续？')};
+       await finishProfile(await sync(next,targetFile,journal),snapshot,journalKey);}}catch(err){if(restored)throw Error('配置已重建，但应用失败：'+errorText(err));throw err;}
+     for(const id of applied){const r=detections[p.id]?.[id];if(r&&JSON.stringify(r.capabilities)!==JSON.stringify(overrides[id])){delete results[p.id]?.[id];delete detections[p.id]?.[id];delete comparisons[p.id]?.[id];}}
      feedback={message:`${restored?'已从本地记录重建配置；':''}已应用${applied.length}个模型；移除${removed.length}个；跳过${skipped.length}个。${skipped.length?'\n'+skipped.join('\n'):''}`,error:false};
     }
    }else if(m.type==='probePreferences'){
@@ -242,6 +271,53 @@ export function activate(context:vscode.ExtensionContext){
  context.subscriptions.push(vscode.commands.registerCommand('jiangyx.gatewaySync.recover',async()=>{const p=await vscode.window.showQuickPick(store.providers.filter(p=>p.rotation).map(p=>({label:p.name,description:p.syncError,id:p.id})));if(p){const op=await vscode.window.showQuickPick(find(p.id).rotation?.phase==='cleanup'?['继续清理']:['继续重试','放弃未提交切换']);if(!op)return;const r=await safe({type:'recover',id:p.id,abandon:op==='放弃未提交切换'});if(!r.ok)await vscode.window.showErrorMessage(r.error!);}}));
  for(const [command,type] of [['jiangyx.gatewaySync.migrate','migrate'],['jiangyx.gatewaySync.rebuild','rebuild']])context.subscriptions.push(vscode.commands.registerCommand(command,async()=>{const result=await safe({type});if(!result.ok)await vscode.window.showErrorMessage(result.error!);}));
  if(vscode.extensions?.getExtension(legacyId))void vscode.window.showInformationMessage('检测到旧版网关扩展。请使用一次性迁移助手，不要先卸载旧版。','迁移说明').then(choice=>{if(choice)void vscode.commands.executeCommand('jiangyx.gatewaySync.migrate');});
+ // Native compare/overwrite buttons are not extension events. Observe the actual saved file.
+ const scheduled=new Map<string,ReturnType<typeof setTimeout>>(),watchers=new Map<string,vscode.FileSystemWatcher>();
+ let stopped=false;const pendingKeys=()=>context.globalState.keys?.().filter(key=>key.startsWith('pendingGroup.'))??[];
+ const resumeSaved=async(file:string)=>{
+  if(stopped||competing)return;
+  if(busy){queueResume(file);return;}
+  if(vscode.workspace.textDocuments.some(doc=>doc.uri.fsPath===file&&doc.isDirty)||!existsSync(file))return;
+  const items=pendingKeys().map(key=>({key,pending:context.globalState.get<PendingGroup>(key)})).filter(item=>item.pending?.approved&&item.pending.file===file);
+  if(!items.length){watchers.get(file)?.dispose();watchers.delete(file);return;}
+  busy=true;
+  try{for(const {key,pending} of items){
+   if(stopped)break;
+   const approved=pending!.approved!,p=store.providers.find(v=>v.id===approved.providerId);
+   if(!p||key!==journalKeyFor(p,approved.profileKey)||p.rotation||p.importDraft)continue;
+   try{
+    if(!decode(readFileSync(file,'utf8')).some(g=>g?.vendor==='customendpoint'&&g.name===pending!.group))continue;
+    const snapshot=await currentProfile();if(snapshot.file!==file||snapshot.key!==approved.profileKey||stopped)continue;
+    const scoped=profileScoped(p,snapshot);
+    if(scoped.binding?.group===pending!.group&&scoped.binding.reference===pending!.reference){await context.globalState.update(key,undefined);continue;}
+    if(approvalSource(p)!==approved.source)throw Error('供应商或模型配置已变化，请重新确认应用');
+    const models=[...scoped.models,...(scoped.archivedModels??[])];
+    const wanted=approved.selected.map(id=>{const model=models.find(m=>m.id===id);if(!model)throw Error('模型已变化，请重新应用');return copilotModel(scoped.baseUrl,model,scoped.template,approved.overrides[id]);});
+    const journal:GroupJournal={pending,resumeOnly:true,confirmLegacy:async()=>false,save:async value=>context.globalState.update(key,{...value,approved})};
+    const next={...scoped,selected:approved.selected,overrides:approved.overrides};
+    const updated=await applyProvider(next,'',wanted,undefined,file,journal);
+    await finishProfile({...updated,syncError:undefined},snapshot,key);
+    feedback={message:`已自动完成保存：${approved.selected.length} 个模型`,error:false};
+   }catch(e){const message='配置尚未自动完成：'+errorText(e);feedback={message,error:true};output.appendLine(message);}
+  }}finally{busy=false;operation=undefined;state();}
+ };
+ const queueResume=(file:string)=>{
+  if(stopped||competing||scheduled.has(file))return;
+  scheduled.set(file,setTimeout(()=>{scheduled.delete(file);void resumeSaved(file);},250));
+ };
+ const watchPending=(file:string)=>{
+  if(stopped||competing||watchers.has(file)||!vscode.workspace.createFileSystemWatcher)return;
+  try{const watcher=vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(dirname(file)),basename(file)),false,false,true);
+   const changed=()=>queueResume(file);watcher.onDidChange(changed);watcher.onDidCreate(changed);watchers.set(file,watcher);
+  }catch{output.appendLine('无法监听模型文件变化，仍可通过 VS Code 保存事件续接');}
+ };
+ const documentChanged=(doc:vscode.TextDocument)=>{
+  if(!doc.isDirty&&!doc.uri.authority&&['file','vscode-userdata'].includes(doc.uri.scheme)&&pendingKeys().some(key=>context.globalState.get<PendingGroup>(key)?.file===doc.uri.fsPath))queueResume(doc.uri.fsPath);
+ };
+ if(vscode.workspace.onDidSaveTextDocument)context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(documentChanged));
+ if(vscode.workspace.onDidChangeTextDocument)context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(event=>documentChanged(event.document)));
+ for(const key of pendingKeys()){const pending=context.globalState.get<PendingGroup>(key);if(pending?.approved){watchPending(pending.file);queueResume(pending.file);}}
+ context.subscriptions.push({dispose(){stopped=true;for(const timer of scheduled.values())clearTimeout(timer);for(const watcher of watchers.values())watcher.dispose();}});
  let ticking=false;const tick=async()=>{if(competing||busy||ticking)return;ticking=true;try{for(const id of store.providers.map(p=>p.id)){const p=store.providers.find(p=>p.id===id);if(p?.automatic&&!p.rotation&&(!p.lastRefresh||Date.now()-Date.parse(p.lastRefresh)>p.interval*60000)){busy=true;try{await refresh(p);}catch(e){output.appendLine(errorText(e));}finally{busy=false;operation=undefined;state();}}}}finally{ticking=false;}};
  const timer=setInterval(()=>void tick(),60000);const startup=setTimeout(()=>void tick(),3000);
  context.subscriptions.push({dispose(){clearInterval(timer);clearTimeout(startup);cancel?.abort();panel?.dispose();}});

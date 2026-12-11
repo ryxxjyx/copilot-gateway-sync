@@ -3,21 +3,26 @@ import {DEFAULT_TEMPLATE} from '../src/core/models';
 import {mkdtempSync,writeFileSync,readFileSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-mock.module('vscode',()=>({env:{remoteName:undefined},Uri:{file:(fsPath:string)=>({fsPath})},extensions:{getExtension:()=>undefined},ExtensionMode:{Production:1,Development:2,Test:3},ProgressLocation:{Notification:15},window:{withProgress:async(_:any,fn:any)=>fn({report(){}},{onCancellationRequested:()=>({dispose(){}})}),createOutputChannel:()=>({appendLine(){},dispose(){}})},commands:{registerCommand:()=>({dispose(){}})},workspace:{textDocuments:[]}}));
+mock.module('vscode',()=>({RelativePattern:class {constructor(public base:any,public pattern:string){}},env:{remoteName:undefined},Uri:{file:(fsPath:string)=>({fsPath})},extensions:{getExtension:()=>undefined},ExtensionMode:{Production:1,Development:2,Test:3},ProgressLocation:{Notification:15},window:{withProgress:async(_:any,fn:any)=>fn({report(){}},{onCancellationRequested:()=>({dispose(){}})}),createOutputChannel:()=>({appendLine(){},dispose(){}})},commands:{registerCommand:()=>({dispose(){}})},workspace:{textDocuments:[]}}));
 const {activate}=require('../src/extension') as typeof import('../src/extension');
 function setup(bound=false){const data=new Map<string,any>();const p={id:'p',name:'mock',baseUrl:'http://127.0.0.1',source:'models',automatic:false,interval:60,httpApproved:true,template:DEFAULT_TEMPLATE,templateConfirmed:false,models:[{id:'a',name:'a',source:'user-template'}],overrides:{},selected:bound?['a']:[],owned:[],...(bound?{binding:{file:'Z:/nonexistent-local-test/chatLanguageModels.json',group:'test',reference:'${input:chat.lm.secret.fake}'}}:{})};data.set('store.v2',{activeId:'p',providers:[p]});
  const secrets=new Map([['key.p','fake-local']]);const deletedKeys:string[]=[];let failSecretDelete=false;
- const open=()=>{const context:any={extensionMode:3,extension:{packageJSON:{version:'test'}},subscriptions:[],globalState:{get:(k:string)=>structuredClone(data.get(k)),update:async(k:string,v:any)=>{data.set(k,structuredClone(v));}},secrets:{get:async(k:string)=>secrets.get(k),store:async(k:string,v:string)=>{secrets.set(k,v);},delete:async(k:string)=>{if(failSecretDelete)throw Error('secret unavailable');deletedKeys.push(k);secrets.delete(k);}}};const api=activate(context)!;return{api,close:()=>context.subscriptions.forEach((d:any)=>d.dispose())};};return{data,open,secrets,deletedKeys,setSecretFailure:(value:boolean)=>failSecretDelete=value};}
+ const open=()=>{const context:any={extensionMode:3,extension:{packageJSON:{version:'test'}},subscriptions:[],globalState:{keys:()=>[...data.keys()],get:(k:string)=>structuredClone(data.get(k)),update:async(k:string,v:any)=>{data.set(k,structuredClone(v));}},secrets:{get:async(k:string)=>secrets.get(k),store:async(k:string,v:string)=>{secrets.set(k,v);},delete:async(k:string)=>{if(failSecretDelete)throw Error('secret unavailable');deletedKeys.push(k);secrets.delete(k);}}};const api=activate(context)!;return{api,close:()=>context.subscriptions.forEach((d:any)=>d.dispose())};};return{data,open,secrets,deletedKeys,setSecretFailure:(value:boolean)=>failSecretDelete=value};}
+function probeFixture(p:any,fail=false){
+ const requests:string[]=[];
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){const b:any=await req.json();requests.push(b.model);if(fail)return new Response('',{status:404});return Response.json({choices:[{message:{content:JSON.stringify(b).includes('image/png')?'blue':'OK'}}]});}});
+ p.baseUrl=`http://127.0.0.1:${server.port}/v1`;p.template={...p.template,apiType:'chat-completions',toolCalling:false,vision:false,thinking:false};return {requests,close:()=>server.stop(true)};
+}
 test('one million model/template persist across extension restart without gateway or Copilot binding',async()=>{const s=setup(),h=s.open();const large={...DEFAULT_TEMPLATE,contextWindow:1000000,maxInputTokens:900000,maxOutputTokens:100000};try{expect((await h.api.dispatch({type:'configure',id:'p',modelId:'a',capabilities:large})).ok).toBe(true);expect((await h.api.dispatch({type:'saveTemplate',id:'p',template:large,templateConfirmed:true})).ok).toBe(true);}finally{h.close();}const restarted=s.open();try{expect(restarted.api.state().providers[0].overrides.a).toEqual(large);expect(restarted.api.state().providers[0].template).toEqual(large);}finally{restarted.close();}});
 test('bound save writes one million to isolated Copilot JSON and retains it on restart',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-limits-')),file=join(dir,'chatLanguageModels.json'),s=setup(true);const store=s.data.get('store.v2');store.providers[0].binding.file=file;writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.fake}',models:[]}]));const h=s.open();try{const r=await h.api.dispatch({type:'configure',id:'p',modelId:'a',capabilities:{...DEFAULT_TEMPLATE,contextWindow:1000000,maxInputTokens:900000,maxOutputTokens:100000}});expect(r.ok).toBe(true);expect(JSON.parse(readFileSync(file,'utf8'))[0].models[0].contextWindow).toBe(1000000);expect(h.api.state().providers[0].syncError).toBeUndefined();}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
 test('bulk maxima replace declared limits only and leave unknown models untouched',async()=>{const s=setup(),store=s.data.get('store.v2');store.providers[0].models.push({id:'b',name:'b',source:'user-template',limits:{contextWindow:1000000,maxOutputTokens:128000,maxInputTokens:900000}});store.providers[0].overrides.a={...DEFAULT_TEMPLATE,contextWindow:500000};const h=s.open();try{h.api.setConfirmForTest(async text=>{expect(text).toContain('上限未知');return true;});expect((await h.api.dispatch({type:'maximizeLimits',id:'p'})).ok).toBe(true);const p=h.api.state().providers[0];expect(p.overrides.a.contextWindow).toBe(500000);expect(p.overrides.b.contextWindow).toBe(1000000);expect(p.overrides.b.maxOutputTokens).toBe(128000);expect(p.overrides.b.maxInputTokens).toBe(900000);}finally{h.close();}});
-test('unified apply/remove respects subset and keeps unrelated selected model',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-apply-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),store=s.data.get('store.v2'),p=store.providers[0];p.binding.file=file;p.templateConfirmed=true;p.template={...DEFAULT_TEMPLATE,contextWindow:1000000};p.models.push({id:'b',name:'b',source:'user-template'});writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.fake}',models:[]}]));const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'apply',id:'p',ids:['b']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['a','b']);expect(h.api.state().providers[0].overrides.b.contextWindow).toBe(1000000);expect((await h.api.dispatch({type:'remove',id:'p',ids:['a']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['b']);expect(JSON.parse(readFileSync(file,'utf8'))[0].models.map((m:any)=>m.id)).toEqual(['b']);}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
-for(const scenario of ['empty','empty array','cancel','dirty','corrupt'] as const){
+test('unified apply/remove respects subset and keeps unrelated selected model',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-apply-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),store=s.data.get('store.v2'),p=store.providers[0];p.binding.file=file;p.templateConfirmed=true;p.template={...DEFAULT_TEMPLATE,contextWindow:1000000};const probe=probeFixture(p);p.models.push({id:'b',name:'b',source:'user-template'});writeFileSync(file,JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.fake}',models:[]}]));const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'apply',id:'p',ids:['b']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['a','b']);expect(h.api.state().providers[0].overrides.b.contextWindow).toBe(1000000);expect((await h.api.dispatch({type:'remove',id:'p',ids:['a']})).ok).toBe(true);expect(h.api.state().providers[0].selected).toEqual(['b']);expect(JSON.parse(readFileSync(file,'utf8'))[0].models.map((m:any)=>m.id)).toEqual(['b']);}finally{probe.close();h.close();rmSync(dir,{recursive:true,force:true});}});
+for(const scenario of ['empty','empty array','cancel','cancel preview','all failed','dirty','corrupt'] as const){
  test(`explicit apply recovery: ${scenario}`,async()=>{
   const dir=mkdtempSync(join(tmpdir(),'gateway-apply-recovery-')),file=join(dir,'chatLanguageModels.json');
-  const original=scenario==='empty'?'':scenario==='corrupt'?'[{"name":"manual"':'[]';
+  const original=scenario==='empty'||scenario==='cancel preview'||scenario==='all failed'?'':scenario==='corrupt'?'[{"name":"manual"':'[]';
   const s=setup(true),providers=s.data.get('store.v2').providers,p=providers[0];
-  p.binding.file=file;p.baseUrl='http://127.0.0.1:43123/v1';p.templateConfirmed=true;p.owned=['a'];
+  p.binding.file=file;const probe=probeFixture(p,scenario==='all failed');p.templateConfirmed=true;p.owned=['a'];
   const other=structuredClone(p);other.id='q';other.binding.group='second';other.binding.reference='${input:chat.lm.secret.second}';
   other.models=[{id:'c',name:'c',source:'user-template'}];other.selected=['c'];other.owned=['c'];other.baseUrl=p.baseUrl;providers.push(other);
   p.models.push({id:'b',name:'b',source:'user-template'});writeFileSync(file,original);
@@ -28,10 +33,10 @@ for(const scenario of ['empty','empty array','cancel','dirty','corrupt'] as cons
   vs.commands.executeCommand=async(cmd:string)=>{commands.push(cmd);expect(cmd).toBe(openCommand);vs.window.activeTextEditor={document};};
   const h=s.open();try{
    const before=structuredClone(s.data.get('store.v2'));
-   h.api.setConfirmForTest(async text=>{prompts.push(text);return scenario!=='cancel';});
+   h.api.setConfirmForTest(async text=>{prompts.push(text);return scenario!=='cancel'&&(scenario!=='cancel preview'||prompts.length===1);});
    const result=await h.api.dispatch({type:'apply',id:'p',ids:['b']});
    if(scenario==='empty'||scenario==='empty array'){
-    expect(result.error).toBeUndefined();expect(result.ok).toBe(true);expect(commands).toContain(openCommand);expect(prompts).toHaveLength(1);
+    expect(result.error).toBeUndefined();expect(result.ok).toBe(true);expect(commands).toContain(openCommand);expect(prompts).toHaveLength(2);expect(probe.requests).toContain('b');
     const groups=JSON.parse(readFileSync(file,'utf8'));expect(groups).toHaveLength(2);
     for(const [provider,ids] of [[p,['a','b']],[other,['c']]] as const){
      const group=groups.find((g:any)=>g.name===provider.binding.group);
@@ -41,12 +46,14 @@ for(const scenario of ['empty','empty array','cancel','dirty','corrupt'] as cons
     }
     const backups=join(dir,'GatewaySync-backups');expect(readdirSync(backups).map(n=>readFileSync(join(backups,n),'utf8'))).toContain(original);
    }else{
-    expect(result.ok).toBe(scenario==='cancel');
-    if(scenario==='cancel'){expect(prompts).toHaveLength(1);expect(commands).toEqual([]);}
+    expect(result.ok).toBe(scenario==='cancel'||scenario==='cancel preview');
+    if(scenario==='cancel preview'){expect(prompts).toHaveLength(2);expect(probe.requests).toContain('b');expect(prompts[1]).not.toContain('未检测');}
+    if(scenario==='all failed'){expect(prompts).toHaveLength(1);expect(probe.requests).toContain('b');expect(result.error).toContain('没有可应用的模型');}
+    if(scenario==='cancel'){expect(prompts).toHaveLength(1);expect(commands).toEqual([openCommand]);expect(probe.requests).toEqual([]);}
     expect(readFileSync(file,'utf8')).toBe(original);expect(readdirSync(dir)).toEqual(['chatLanguageModels.json']);
     expect(s.data.get('store.v2')).toEqual(before);
    }
-  }finally{h.close();[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
+  }finally{probe.close();h.close();[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
  });
 }
 
@@ -65,7 +72,7 @@ test('provider deletion rejects changed secret reference without modifying JSON 
 test('deletion treats an already removed Copilot group as clean',async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-delete-missing-group-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),p=s.data.get('store.v2').providers[0];p.binding.file=file;p.owned=['a'];writeFileSync(file,JSON.stringify([{name:'unrelated',models:[{id:'manual'}]}]));const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'deleteProvider',id:'p'})).ok).toBe(true);expect(h.api.state().providers).toEqual([]);expect(s.deletedKeys).toEqual(['key.p']);}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
 for(const empty of [true,false])test('supplier deletion removes empty owned group and apiKey reference '+empty,async()=>{const dir=mkdtempSync(join(tmpdir(),'gateway-secret-reference-')),file=join(dir,'chatLanguageModels.json'),s=setup(true),p=s.data.get('store.v2').providers[0];p.binding.file=file;p.owned=['a'];writeFileSync(file,'// preserved header\n'+JSON.stringify([{name:'test',vendor:'customendpoint',apiKey:p.binding.reference,models:empty?[]:[{id:'a'}],settings:{a:{reasoningEffort:'max'}}},{name:'other',apiKey:'other-ref',models:[{id:'manual'}]}]));const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'deleteProvider',id:'p'})).ok).toBe(true);const text=readFileSync(file,'utf8');expect(text).not.toContain(p.binding.reference);expect(text).toContain('preserved header');expect(text).toContain('other-ref');expect(text).not.toContain('reasoningEffort');expect(s.deletedKeys).toEqual(['key.p']);}finally{h.close();rmSync(dir,{recursive:true,force:true});}});
 test('missing notification API still completes detection and releases busy',async()=>{const vs=require('vscode'),saved=vs.window.withProgress;vs.window.withProgress=undefined;const s=setup(),p=s.data.get('store.v2').providers[0];const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(){return Response.json({choices:[{message:{content:'OK'}}]});}});p.baseUrl=`http://127.0.0.1:${server.port}`;const h=s.open();try{h.api.setConfirmForTest(async()=>true);expect((await h.api.dispatch({type:'detect',id:'p',ids:['a']})).ok).toBe(true);expect(h.api.diagnostics().busy).toBe(false);}finally{h.close();vs.window.withProgress=saved;server.stop(true);}});
-test('missing Copilot command stops application but preserves local model configuration',async()=>{const vs=require('vscode'),saved=vs.commands.getCommands;vs.commands.getCommands=async()=>[];const s=setup(),h=s.open();try{h.api.setConfirmForTest(async()=>true);await h.api.dispatch({type:'saveTemplate',id:'p',template:DEFAULT_TEMPLATE,templateConfirmed:true});const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.ok).toBe(false);expect(r.error).toContain('模型配置命令');expect(h.api.state().providers[0].selected).toEqual(['a']);expect(s.deletedKeys).toEqual([]);}finally{h.close();vs.commands.getCommands=saved;}});
+test('missing Copilot command stops application but preserves local model configuration',async()=>{const vs=require('vscode'),saved=vs.commands.getCommands;vs.commands.getCommands=async()=>[];const s=setup(),h=s.open();try{h.api.setConfirmForTest(async()=>true);await h.api.dispatch({type:'saveTemplate',id:'p',template:DEFAULT_TEMPLATE,templateConfirmed:true});const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.ok).toBe(false);expect(r.error).toContain('模型配置命令');expect(h.api.state().providers[0].selected).toEqual([]);expect(s.deletedKeys).toEqual([]);}finally{h.close();vs.commands.getCommands=saved;}});
 test('bound Copilot sync failure retains local one million override and explicit pending error across restart',async()=>{const s=setup(true),h=s.open();try{const r=await h.api.dispatch({type:'configure',id:'p',modelId:'a',capabilities:{...DEFAULT_TEMPLATE,contextWindow:1000000}});expect(r.ok).toBe(false);expect(r.error).toContain('本地已保存');expect(h.api.state().providers[0].overrides.a.contextWindow).toBe(1000000);expect(h.api.state().providers[0].syncError).toContain('未同步');}finally{h.close();}const next=s.open();try{expect(next.api.state().providers[0].overrides.a.contextWindow).toBe(1000000);expect(next.api.state().providers[0].syncError).toContain('未同步');}finally{next.close();}});
 
 test('legacy saved template and override survive restart without new defaults or confirmation',async()=>{
@@ -111,11 +118,12 @@ test('legacy helper install is explicit, digest-checked and local; decline/failu
  }finally{[vs.extensions.getExtension,vs.window.showWarningMessage,vs.window.showInformationMessage,vs.commands.executeCommand]=saved;rmSync(dir,{recursive:true,force:true});}
 });
 
-for(const scenario of ['group only','edited model','edited comment','disk changed','save false'] as const){
+for(const scenario of ['group only','edited model','edited comment','disk changed','save false','resume after overwrite','changed reference','legacy group','store failure','auto overwrite','auto compare save','auto restart'] as const){
  test(`unbound apply after native group creation: ${scenario}`,async()=>{
   const dir=mkdtempSync(join(tmpdir(),'gateway-native-group-')),file=join(dir,'chatLanguageModels.json');
   const manual={name:'manual',models:[{id:'keep'}]},reference='${input:chat.lm.secret.new}';
-  const original='// keep this comment\n['+JSON.stringify(manual)+']';
+  const legacy={name:'Gateway Sync · mock · p',vendor:'customendpoint',apiKey:'${input:chat.lm.secret.legacy}',models:[]};
+  const original='// keep this comment\n['+JSON.stringify(manual)+(scenario==='legacy group'?','+JSON.stringify(legacy):'')+']';
   const external=original.replace('keep this comment','external change');
   writeFileSync(file,original);
   const vs=require('vscode'),saved=[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments];
@@ -124,11 +132,15 @@ for(const scenario of ['group only','edited model','edited comment','disk change
   const savedTexts:string[]=[];
   const doc={uri:{scheme:'file',fsPath:file},isDirty:false,getText:()=>text,save:async()=>{
    savedTexts.push(text);
-   if(scenario==='save false')return false;
+   if(['save false','resume after overwrite','changed reference','auto overwrite','auto compare save','auto restart'].includes(scenario))return false;
    writeFileSync(file,text);doc.isDirty=false;return true;
   }};
-  const s=setup();s.data.get('store.v2').providers[0].templateConfirmed=true;
-  const h=s.open();try{
+  const s=setup(),p=s.data.get('store.v2').providers[0],probe=probeFixture(p);p.templateConfirmed=true;
+  const originalSubscribe=vs.workspace.onDidSaveTextDocument,originalWatcher=vs.workspace.createFileSystemWatcher;
+  let notify:(doc:any)=>void=()=>{},fileChanged=()=>{};
+  vs.workspace.createFileSystemWatcher=()=>({onDidChange(listener:()=>void){fileChanged=listener;},onDidCreate(){},dispose(){fileChanged=()=>{};}});
+  vs.workspace.onDidSaveTextDocument=(listener:typeof notify)=>{notify=listener;return{dispose(){notify=()=>{};}};};
+  let h=s.open();try{
    vs.window.activeTextEditor=undefined;vs.workspace.textDocuments=[doc];
    vs.commands.getCommands=async()=>[open,add];
    vs.commands.executeCommand=async(cmd:string,arg:any)=>{
@@ -140,33 +152,67 @@ for(const scenario of ['group only','edited model','edited comment','disk change
     if(scenario==='disk changed')writeFileSync(file,external);
     doc.isDirty=true;
    };
-   h.api.setConfirmForTest(async()=>true);
+   const prompts:string[]=[];h.api.setConfirmForTest(async message=>{prompts.push(message);return true;});
+   const set=s.data.set.bind(s.data);let failStore=scenario==='store failure';
+   s.data.set=(key,value)=>{if(failStore&&key==='store.v2'&&value.providers[0].binding)throw Error('模拟绑定保存失败');return set(key,value);};
    const result=await h.api.dispatch({type:'apply',id:'p',ids:['a']});
    expect(nativeCalls).toBe(1);
-   expect(savedTexts).toEqual(scenario==='group only'||scenario==='save false'?[text]:[]);
+   expect(savedTexts).toEqual(['group only','save false','resume after overwrite','changed reference','legacy group','store failure','auto overwrite','auto compare save','auto restart'].includes(scenario)?[text]:[]);
    const disk=readFileSync(file,'utf8'),provider=h.api.state().providers[0];
-   if(scenario==='group only'){
+   if(scenario==='store failure'){
+    expect(result.error).toContain('模拟绑定保存失败');expect(provider.binding).toBeUndefined();
+    expect(require('../src/core/sync').decode(disk)[1].models.map((m:any)=>m.id)).toEqual(['a']);
+    failStore=false;h.close();const retry=s.open();try{retry.api.setConfirmForTest(async()=>true);const next=await retry.api.dispatch({type:'apply',id:'p',ids:['a']});expect(next.error).toBeUndefined();expect(nativeCalls).toBe(1);expect(retry.api.state().providers[0].owned).toEqual(['a']);expect(readFileSync(file,'utf8')).toBe(disk);}finally{retry.close();}
+   }else if(scenario==='legacy group'){
+    expect(result.error).toBeUndefined();expect(prompts.some(m=>m.includes('未绑定的同名'))).toBe(true);
+    const [preserved,old,created]=require('../src/core/sync').decode(disk);expect(preserved).toEqual(manual);expect(old).toEqual(legacy);expect(created.name).not.toBe(legacy.name);expect(created.models.map((m:any)=>m.id)).toEqual(['a']);
+   }else if(scenario==='group only'){
     expect(result.error).toBeUndefined();expect(result.ok).toBe(true);
     const {decode}=require('../src/core/sync');
     expect(decode(savedTexts[0])[1].models).toEqual([]);
     const [preserved,created]=decode(disk);expect(preserved).toEqual(manual);expect(disk).toContain('// keep this comment');
     expect(created.models.map((m:any)=>m.id)).toEqual(['a']);expect(created.apiKey).toBe(reference);
-    expect(provider.binding).toEqual({file,group:groupName,reference});expect(provider.owned).toEqual(['a']);
+    expect(provider.binding).toMatchObject({file,group:groupName,reference});expect(provider.owned).toEqual(['a']);
    }else{
     expect(result.ok).toBe(false);expect(doc.isDirty).toBe(true);
     expect(disk).toBe(scenario==='disk changed'?external:original);
     expect(provider.binding).toBeUndefined();expect(provider.owned).toEqual([]);
    }
-  }finally{h.close();[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
+   if(scenario.startsWith('auto ')){
+    const calls=probe.requests.length,confirmed=prompts.length;
+    if(scenario==='auto compare save'){notify(doc);await Bun.sleep(350);expect(readFileSync(file,'utf8')).toBe(original);expect(doc.isDirty).toBe(true);}
+    if(scenario==='auto restart'){h.close();h=s.open();}
+    const compared={name:'external',models:[{id:'keep-external'}]};
+    const savedText=scenario==='auto compare save'?text.slice(0,-1)+','+JSON.stringify(compared)+']':text;
+    writeFileSync(file,savedText);doc.isDirty=false;
+    if(scenario==='auto overwrite'){fileChanged();fileChanged();}
+    if(scenario==='auto compare save'){notify(doc);notify(doc);}
+    for(let i=0;i<30&&!h.api.state().providers[0].binding;i++)await Bun.sleep(40);
+    expect(h.api.state().providers[0].binding?.group).toBe(groupName);expect(nativeCalls).toBe(1);expect(probe.requests).toHaveLength(calls);expect(prompts).toHaveLength(confirmed);
+    const [preserved,completed]=require('../src/core/sync').decode(readFileSync(file,'utf8'));expect(preserved).toEqual(manual);expect(completed.models.map((m:any)=>m.id)).toEqual(['a']);if(scenario==='auto compare save')expect(require('../src/core/sync').decode(readFileSync(file,'utf8'))[2]).toEqual(compared);
+   }
+   if(scenario==='resume after overwrite'||scenario==='changed reference'){
+    const overwritten=scenario==='changed reference'?text.replace(reference,'${input:chat.lm.secret.changed}'):text;
+    writeFileSync(file,overwritten);doc.isDirty=false;h.close();
+    const retry=s.open();try{retry.api.setConfirmForTest(async()=>true);const next=await retry.api.dispatch({type:'apply',id:'p',ids:['a']});
+     expect(nativeCalls).toBe(1);
+     if(scenario==='changed reference'){expect(next.error).toContain('待完成模型组或文件已变化');expect(readFileSync(file,'utf8')).toBe(overwritten);}
+     else{expect(next.error).toBeUndefined();const [preserved,completed]=require('../src/core/sync').decode(readFileSync(file,'utf8'));expect(preserved).toEqual(manual);expect(completed.apiKey).toBe(reference);expect(completed.models.map((m:any)=>m.id)).toEqual(['a']);expect(retry.api.state().providers[0].binding?.group).toBe(groupName);expect([...s.data].filter(([key,value])=>key.startsWith('pendingGroup.')&&value)).toEqual([]);expect(readFileSync(file,'utf8')).not.toContain('fake-local');}
+    }finally{retry.close();}
+   }
+  }finally{probe.close();h.close();vs.workspace.onDidSaveTextDocument=originalSubscribe;vs.workspace.createFileSystemWatcher=originalWatcher;[vs.commands.getCommands,vs.commands.executeCommand,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
  });
 }
 
-test('SSH apply creates a named profile model file without changing the default profile',async()=>{
+for(const remoteName of [undefined,'ssh-remote'])test(`apply creates a named profile model file without changing default (${remoteName??'local'})`,async()=>{
  const vs=require('vscode'),s=setup(true),p=s.data.get('store.v2').providers[0],dir=mkdtempSync(join(tmpdir(),'gateway-ssh-')),base=join(dir,'chatLanguageModels.json'),profile=join(dir,'profiles','ssh'),target=join(profile,'chatLanguageModels.json');
- require('fs').mkdirSync(profile,{recursive:true});p.templateConfirmed=true;p.owned=['a'];p.binding.file=base;p.baseUrl='http://127.0.0.1/v1';const original=JSON.stringify([{name:p.binding.group,vendor:'customendpoint',apiKey:p.binding.reference,models:[]}]);writeFileSync(base,original);
+ require('fs').mkdirSync(profile,{recursive:true});p.templateConfirmed=true;p.owned=['a'];p.binding.file=base;const probe=probeFixture(p);const original=JSON.stringify([{name:p.binding.group,vendor:'customendpoint',apiKey:p.binding.reference,models:[]}]);writeFileSync(base,original);
  const saved=[vs.env.remoteName,vs.commands.executeCommand,vs.commands.getCommands,vs.window.activeTextEditor,vs.workspace.textDocuments];const doc={uri:{scheme:'vscode-userdata',fsPath:target},isDirty:false,getText:()=>require('fs').existsSync(target)?readFileSync(target,'utf8'):''};let adds=0;
- vs.env.remoteName='ssh-remote';vs.workspace.textDocuments=[doc];vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson','lm.addLanguageModelsProviderGroup'];vs.commands.executeCommand=async(cmd:string,arg:any)=>{if(cmd==='workbench.action.openLanguageModelsJson')vs.window.activeTextEditor={document:doc};else{adds++;writeFileSync(target,JSON.stringify([...JSON.parse(readFileSync(target,'utf8')),{...arg,apiKey:'${input:chat.lm.secret.ssh}'}]));}};
- const h=s.open();try{h.api.setConfirmForTest(async()=>true);for(let i=0;i<2;i++){const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.error).toBeUndefined();expect(readFileSync(base,'utf8')).toBe(original);expect(JSON.parse(readFileSync(target,'utf8'))[0].models[0].id).toBe('a');}expect(adds).toBe(1);const sshBytes=readFileSync(target,'utf8');vs.env.remoteName=undefined;doc.uri.fsPath=base;const back=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(back.error).toBeUndefined();expect(adds).toBe(1);expect(readFileSync(target,'utf8')).toBe(sshBytes);expect(JSON.parse(readFileSync(base,'utf8'))[0].apiKey).toBe(p.binding.reference);}finally{h.close();[vs.env.remoteName,vs.commands.executeCommand,vs.commands.getCommands,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
+ vs.env.remoteName=remoteName;vs.workspace.textDocuments=[doc];vs.commands.getCommands=async()=>['workbench.action.openLanguageModelsJson','lm.addLanguageModelsProviderGroup'];vs.commands.executeCommand=async(cmd:string,arg:any)=>{if(cmd==='workbench.action.openLanguageModelsJson')vs.window.activeTextEditor={document:doc};else{adds++;writeFileSync(target,JSON.stringify([...JSON.parse(readFileSync(target,'utf8')),{...arg,apiKey:'${input:chat.lm.secret.ssh}'}]));}};
+ let h=s.open();try{
+  h.api.setConfirmForTest(async text=>{if(text.includes('将应用并添加'))doc.uri.fsPath=base;return true;});
+  const moved=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(moved.error).toContain('Profile 已改变');expect(require('fs').existsSync(target)).toBe(false);expect(readFileSync(base,'utf8')).toBe(original);doc.uri.fsPath=target;
+  for(let i=0;i<2;i++){if(i){h.close();h=s.open();}h.api.setConfirmForTest(async()=>true);const r=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(r.error).toBeUndefined();expect(readFileSync(base,'utf8')).toBe(original);expect(JSON.parse(readFileSync(target,'utf8'))[0].models[0].id).toBe('a');}expect(adds).toBe(1);const sshBytes=readFileSync(target,'utf8');vs.env.remoteName=undefined;doc.uri.fsPath=base;const back=await h.api.dispatch({type:'apply',id:'p',ids:['a']});expect(back.error).toBeUndefined();expect(adds).toBe(1);expect(readFileSync(target,'utf8')).toBe(sshBytes);expect(JSON.parse(readFileSync(base,'utf8'))[0].apiKey).toBe(p.binding.reference);}finally{probe.close();h.close();[vs.env.remoteName,vs.commands.executeCommand,vs.commands.getCommands,vs.window.activeTextEditor,vs.workspace.textDocuments]=saved;rmSync(dir,{recursive:true,force:true});}
 });
 
 test('model file discovery refuses SSH-authority documents without creating any local file',async()=>{
